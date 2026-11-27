@@ -1,0 +1,243 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Registered customer or store owner profile.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "mobile": { "type": "string", "minLength": 7, "maxLength": 20 },
+        "email": { "type": "string", "maxLength": 150 },
+        "role": { "type": "string", "enum": ["customer", "admin"] },
+        "isBlocked": { "type": "boolean" },
+        "fcmToken": { "type": "string", "maxLength": 512 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "mobile", "role", "isBlocked", "createdAt", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Trusted admin UID registry document.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 150 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Product category for organizing the store catalog.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 240 },
+        "sortOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "sortOrder", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Store inventory product with pricing, stock unit, and visibility.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "categoryName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "sellingPrice": { "type": "number" },
+        "purchaseCost": { "type": "number" },
+        "stock": { "type": "number" },
+        "lowStockThreshold": { "type": "number" },
+        "unit": { "type": "string", "enum": ["Piece", "KG", "Gram", "Litre", "Packet", "Box", "Dozen"] },
+        "imageUrl": { "type": "string", "maxLength": 2048 },
+        "isPublished": { "type": "boolean" },
+        "isArchived": { "type": "boolean" },
+        "isFeatured": { "type": "boolean" },
+        "displayOrder": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "categoryId", "categoryName", "sellingPrice", "purchaseCost", "stock", "lowStockThreshold", "unit", "isPublished", "isArchived", "createdAt", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer online pickup order with cash-only settlement.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "customerMobile": { "type": "string", "minLength": 7, "maxLength": 20 },
+        "items": { "type": "array" },
+        "totalAmount": { "type": "number" },
+        "deliveryMethod": { "type": "string", "enum": ["Shop Pickup Only"] },
+        "paymentMethod": { "type": "string", "enum": ["Cash Only"] },
+        "paymentStatus": { "type": "string", "enum": ["Unpaid", "Paid"] },
+        "status": { "type": "string", "enum": ["Pending", "Accepted", "Preparing", "Ready for Pickup", "Completed", "Rejected", "Cancelled"] },
+        "restocked": { "type": "boolean" },
+        "note": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderNumber", "customerId", "customerName", "customerMobile", "items", "totalAmount", "deliveryMethod", "paymentMethod", "paymentStatus", "status", "restocked", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Real-time store alert for orders and stock thresholds.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["new_order", "order_cancelled", "low_stock", "out_of_stock", "system"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "totalAmount": { "type": "number" },
+        "isRead": { "type": "boolean" },
+        "recipientRole": { "type": "string", "enum": ["admin", "customer"] },
+        "recipientId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "title", "message", "isRead", "recipientRole", "createdAt"]
+    },
+    "InventoryTransaction": {
+      "title": "InventoryTransaction",
+      "description": "Immutable stock movement audit log.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "unit": { "type": "string", "maxLength": 20 },
+        "previousStock": { "type": "number" },
+        "addedQuantity": { "type": "number" },
+        "reducedQuantity": { "type": "number" },
+        "newStock": { "type": "number" },
+        "reason": { "type": "string", "enum": ["Offline Sale", "New Purchase", "Damaged Product", "Stock Correction", "Online Order", "Order Restock", "Other"] },
+        "note": { "type": "string", "maxLength": 300 },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "productId", "productName", "unit", "previousStock", "addedQuantity", "reducedQuantity", "newStock", "reason", "actorId", "createdAt"]
+    },
+    "OfflineSale": {
+      "title": "OfflineSale",
+      "description": "In-shop POS cash sale record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "saleNumber": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "customerMobile": { "type": "string", "maxLength": 20 },
+        "items": { "type": "array" },
+        "totalAmount": { "type": "number" },
+        "cashReceived": { "type": "number" },
+        "changeGiven": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["Cash"] },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "saleNumber", "items", "totalAmount", "cashReceived", "changeGiven", "paymentMethod", "createdBy", "createdAt"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "Shop operating or stock purchase expense with edit history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": { "type": "string", "enum": ["Product Purchase", "Electricity Bill", "Shop Rent", "Transportation", "Other"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "amount": { "type": "number" },
+        "expenseDate": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "note": { "type": "string", "maxLength": 400 },
+        "isDeleted": { "type": "boolean" },
+        "history": { "type": "array" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "category", "title", "amount", "expenseDate", "isDeleted", "history", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ShopSettings": {
+      "title": "ShopSettings",
+      "description": "Store identity, contact, hours, and pickup instructions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "address": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "contact": { "type": "string", "minLength": 5, "maxLength": 30 },
+        "logoUrl": { "type": "string", "maxLength": 2048 },
+        "profilePhotoUrl": { "type": "string", "maxLength": 2048 },
+        "bannerImages": { "type": "array" },
+        "welcomeMessage": { "type": "string", "maxLength": 300 },
+        "promotionalText": { "type": "string", "maxLength": 300 },
+        "openingHours": { "type": "string", "maxLength": 120 },
+        "isOpen": { "type": "boolean" },
+        "pickupInstructions": { "type": "string", "maxLength": 500 },
+        "defaultLowStockThreshold": { "type": "number" },
+        "enableLowStockAlerts": { "type": "boolean" },
+        "enableOutOfStockAlerts": { "type": "boolean" },
+        "currencyCode": { "type": "string", "enum": ["INR", "USD", "BDT", "EUR", "GBP"] },
+        "currencySymbol": { "type": "string", "maxLength": 8 },
+        "customerNotifications": { "type": "object" },
+        "orderSettings": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "shopName", "address", "contact", "openingHours", "isOpen", "pickupInstructions", "defaultLowStockThreshold", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Customer and owner user profiles with PII isolation."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Verified shop owner admin markers."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Store product categories."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Store catalog products with stock and pricing."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer pickup orders with cash-only status tracking."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Real-time notifications for owner and customers."
+    },
+    "/inventoryTransactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/InventoryTransaction" },
+      "description": "Immutable stock adjustment and sale ledger."
+    },
+    "/offlineSales/{saleId}": {
+      "schema": { "$ref": "#/entities/OfflineSale" },
+      "description": "In-shop manual POS cash sales."
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "Business expense records with edit history."
+    },
+    "/shopSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/ShopSettings" },
+      "description": "Shop profile and operational settings."
+    }
+  }
+}
