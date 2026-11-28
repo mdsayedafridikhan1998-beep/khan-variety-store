@@ -2,9 +2,18 @@ import type { Timestamp } from 'firebase/firestore';
 
 export type UserRole = 'customer' | 'admin';
 
-export type ProductUnit = 'Piece' | 'KG' | 'Gram' | 'Litre' | 'Packet' | 'Box' | 'Dozen';
+export type ProductUnit = 'Piece' | 'KG' | 'Gram' | 'ML' | 'Litre' | 'Packet' | 'Box' | 'Dozen';
 
-export const PRODUCT_UNITS: ProductUnit[] = ['Piece', 'KG', 'Gram', 'Litre', 'Packet', 'Box', 'Dozen'];
+export const PRODUCT_UNITS: ProductUnit[] = [
+  'Piece',
+  'KG',
+  'Gram',
+  'ML',
+  'Litre',
+  'Packet',
+  'Box',
+  'Dozen',
+];
 
 export type OrderStatus =
   | 'Pending'
@@ -79,10 +88,21 @@ export interface Category {
   updatedAt?: Timestamp | Date | null;
 }
 
+export interface ProductUnitOption {
+  id: string;
+  label: string;
+  unit: ProductUnit;
+  packSize: number;
+  sellingPrice: number;
+  stockDeduct: number;
+}
+
 export interface Product {
   id: string;
   name: string;
   description?: string;
+  barcode?: string;
+  otherDetails?: string;
   categoryId: string;
   categoryName: string;
   sellingPrice: number;
@@ -90,6 +110,7 @@ export interface Product {
   stock: number;
   lowStockThreshold: number;
   unit: ProductUnit;
+  unitPrices?: ProductUnitOption[];
   imageUrl?: string;
   isPublished: boolean;
   isArchived: boolean;
@@ -103,6 +124,9 @@ export interface OrderItem {
   productId: string;
   productName: string;
   unit: ProductUnit;
+  unitOptionId?: string;
+  unitLabel?: string;
+  stockDeduct?: number;
   quantity: number;
   sellingPrice: number;
   purchaseCost: number;
@@ -239,4 +263,81 @@ export interface ShopSettings {
 export interface CartItem {
   product: Product;
   quantity: number;
+  selectedUnit?: ProductUnitOption;
 }
+
+export type TeamRoleType = 'Manager' | 'Staff' | 'Custom';
+
+export type TeamPermissionKey =
+  | 'viewProducts'
+  | 'addProducts'
+  | 'editProducts'
+  | 'deleteProducts'
+  | 'uploadPhotos'
+  | 'manageCategories'
+  | 'addStock'
+  | 'reduceStock'
+  | 'manageOrders'
+  | 'manageCustomers'
+  | 'createOfflineSales'
+  | 'manageExpenses'
+  | 'viewSalesReports'
+  | 'viewProfitReports'
+  | 'manageShopSettings'
+  | 'manageNotifications';
+
+export type TeamPermissions = Record<TeamPermissionKey, boolean>;
+
+export interface TeamInvite {
+  id: string; // e.g. "email:member@example.com" or "phone:+919876543210"
+  fullName: string;
+  contactType: 'email' | 'phone';
+  email?: string;
+  phone?: string;
+  roleType: TeamRoleType;
+  customRoleLabel?: string;
+  permissions: TeamPermissions;
+  status: 'Pending' | 'Accepted' | 'Disabled';
+  acceptedUid?: string;
+  invitedBy: string;
+  acceptedAt?: Timestamp | Date | null;
+  createdAt?: Timestamp | Date | null;
+  updatedAt?: Timestamp | Date | null;
+}
+
+export interface TeamMember {
+  uid: string;
+  inviteId: string;
+  fullName: string;
+  email?: string;
+  phone?: string;
+  roleType: TeamRoleType;
+  customRoleLabel?: string;
+  permissions: TeamPermissions;
+  isActive: boolean;
+  invitedBy: string;
+  lastActiveAt?: Timestamp | Date | null;
+  createdAt?: Timestamp | Date | null;
+  updatedAt?: Timestamp | Date | null;
+}
+
+export interface AuditLog {
+  id: string;
+  action: string;
+  summary: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: string;
+  targetId?: string;
+  targetName?: string;
+  createdAt?: Timestamp | Date | null;
+}
+
+export interface ActorAccessContext {
+  uid: string;
+  name: string;
+  roleLabel: string;
+  isSuperAdmin: boolean;
+  permissions: TeamPermissions;
+}
+

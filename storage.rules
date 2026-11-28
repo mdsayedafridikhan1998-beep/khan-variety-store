@@ -4,22 +4,22 @@ service firebase.storage {
   match /b/{bucket}/o {
     match /products/{allPaths=**} {
       allow read: if true;
-      allow create, update: if request.auth != null
-                            && request.auth.token.email_verified == true
-                            && request.auth.token.email == 'mdsayedafridikhan1998@gmail.com'
-                            && request.resource.size < 5 * 1024 * 1024
-                            && request.resource.contentType.matches('image/.*');
+      allow create: if request.auth != null
+                    && (request.auth.token.email_verified == true || request.auth.token.phone_number != null)
+                    && request.resource.size < 5 * 1024 * 1024
+                    && request.resource.contentType.matches('image/.*');
+      allow update: if false;
       allow delete: if request.auth != null
                     && request.auth.token.email_verified == true
                     && request.auth.token.email == 'mdsayedafridikhan1998@gmail.com';
     }
     match /shop/{allPaths=**} {
       allow read: if true;
-      allow create, update: if request.auth != null
-                            && request.auth.token.email_verified == true
-                            && request.auth.token.email == 'mdsayedafridikhan1998@gmail.com'
-                            && request.resource.size < 5 * 1024 * 1024
-                            && request.resource.contentType.matches('image/.*');
+      allow create: if request.auth != null
+                    && (request.auth.token.email_verified == true || request.auth.token.phone_number != null)
+                    && request.resource.size < 5 * 1024 * 1024
+                    && request.resource.contentType.matches('image/.*');
+      allow update: if false;
       allow delete: if request.auth != null
                     && request.auth.token.email_verified == true
                     && request.auth.token.email == 'mdsayedafridikhan1998@gmail.com';

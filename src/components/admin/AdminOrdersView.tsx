@@ -1,13 +1,17 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Download, PackageCheck, RotateCcw, Search, X } from 'lucide-react';
-import type { Order, OrderStatus, ShopSettings } from '../../types';
+import type { ActorAccessContext, Order, OrderStatus, ShopSettings } from '../../types';
 import { downloadOrderSlipPDF, formatCurrency, formatDateTime } from '../../lib/format';
+import { formatReadableFirebaseError } from '../../lib/productUnits';
+import { hasPerm } from '../../lib/permissions';
 import { updateOrderByOwner } from '../../lib/storeOperations';
+import type { ActorAuditInfo } from '../../lib/teamOperations';
 
 interface AdminOrdersViewProps {
   orders: Order[];
   shop: ShopSettings;
   actorId: string;
+  access: ActorAccessContext;
 }
 
 const ORDER_FILTERS: Array<'All' | OrderStatus> = [
@@ -25,7 +29,14 @@ export const AdminOrdersView: React.FC<AdminOrdersViewProps> = ({
   orders,
   shop,
   actorId,
+  access,
 }) => {
+  const actor: ActorAuditInfo = {
+    uid: access.uid,
+    name: access.name,
+    roleLabel: access.roleLabel,
+  };
+  const canManageOrders = hasPerm(access, 'manageOrders');
   const [statusFilter, setStatusFilter] = useState<'All' | OrderStatus>('All');
   const [search, setSearch] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -55,12 +66,12 @@ export const AdminOrdersView: React.FC<AdminOrdersViewProps> = ({
     setError(null);
     setBusyId(order.id);
     try {
-      await updateOrderByOwner({ order, actorId, shopSettings: shop, ...opts });
+      await updateOrderByOwner({ order, actorId, actor, shopSettings: shop, ...opts });
       if (detailOrder?.id === order.id) {
         setDetailOrder(null);
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Order update failed.');
+      setError(formatReadableFirebaseError(err));
     } finally {
       setBusyId(null);
     }
@@ -173,14 +184,15 @@ export const AdminOrdersView: React.FC<AdminOrdersViewProps> = ({
                 <div className="text-xs text-slate-600 border-t border-slate-100 pt-3 flex flex-wrap gap-x-4 gap-y-1">
                   {order.items.map((it, idx) => (
                     <span key={idx}>
-                      {it.productName} × {it.quantity} {it.unit}
+                      {it.productName} × {it.quantity} {it.unitLabel || it.unit}
                     </span>
                   ))}
                   {order.note && <span className="text-amber-800">Note: &ldquo;{order.note}&rdquo;</span>}
                 </div>
 
                 {/* Owner Action Bar */}
-                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                {canManageOrders && (
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
                   {order.status === 'Pending' && (
                     <>
                       <button
@@ -264,7 +276,8 @@ export const AdminOrdersView: React.FC<AdminOrdersViewProps> = ({
                       Restock Cancelled Items
                     </button>
                   )}
-                </div>
+                  </div>
+                )}
               </div>
             );
           })}
@@ -296,7 +309,7 @@ export const AdminOrdersView: React.FC<AdminOrdersViewProps> = ({
                   <div>
                     <p className="font-medium text-slate-900">{item.productName}</p>
                     <p className="text-xs text-slate-500 font-mono">
-                      {item.quantity} {item.unit} × {formatCurrency(item.sellingPrice)}
+                      {item.quantity} × {item.unitLabel || item.unit} @ {formatCurrency(item.sellingPrice)}
                     </p>
                   </div>
                   <span className="font-mono font-semibold tabular-nums">

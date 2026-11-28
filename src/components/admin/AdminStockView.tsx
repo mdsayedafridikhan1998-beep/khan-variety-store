@@ -1,31 +1,61 @@
-import React, { useMemo, useState } from 'react';
-import { AlertTriangle, History, Minus, PackageX, Plus, Search, Sliders, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  History,
+  Minus,
+  PackageX,
+  Plus,
+  Search,
+  Sliders,
+  X,
+} from 'lucide-react';
 import {
   MANUAL_STOCK_REASONS,
+  type ActorAccessContext,
   type InventoryTransaction,
   type Product,
   type StockAdjustmentReason,
 } from '../../types';
 import { formatCurrency, formatDateTime } from '../../lib/format';
+import { formatReadableFirebaseError } from '../../lib/productUnits';
+import { hasPerm } from '../../lib/permissions';
 import { adjustProductStock } from '../../lib/storeOperations';
+import type { ActorAuditInfo } from '../../lib/teamOperations';
+import type { StockQuickMode } from './AdminDashboardView';
 import { StoreImage } from '../StoreImage';
 
 interface AdminStockViewProps {
   products: Product[];
   transactions: InventoryTransaction[];
   actorId: string;
+  access: ActorAccessContext;
   onAddProduct: () => void;
+  stockIntent?: { mode: StockQuickMode; nonce: number };
 }
 
 export const AdminStockView: React.FC<AdminStockViewProps> = ({
   products,
   transactions,
   actorId,
+  access,
   onAddProduct,
+  stockIntent,
 }) => {
+  const actor: ActorAuditInfo = {
+    uid: access.uid,
+    name: access.name,
+    roleLabel: access.roleLabel,
+  };
+  const canAddStock = hasPerm(access, 'addStock');
+  const canReduceStock = hasPerm(access, 'reduceStock');
+  const canAddProducts = hasPerm(access, 'addProducts');
   const [tab, setTab] = useState<'controls' | 'history'>('controls');
   const [search, setSearch] = useState('');
   const [filterAlert, setFilterAlert] = useState<'all' | 'low' | 'out'>('all');
+  const [quickBanner, setQuickBanner] = useState<'add' | 'reduce' | 'out' | null>(null);
+  const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const [adjustModal, setAdjustModal] = useState<{
     product: Product;
@@ -36,6 +66,32 @@ export const AdminStockView: React.FC<AdminStockViewProps> = ({
   const [note, setNote] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!stockIntent || stockIntent.nonce === 0) return;
+    setTab('controls');
+    if (stockIntent.mode === 'out') {
+      setFilterAlert('out');
+      setQuickBanner('out');
+    } else if (stockIntent.mode === 'add') {
+      setFilterAlert('all');
+      setQuickBanner('add');
+    } else if (stockIntent.mode === 'reduce') {
+      setFilterAlert('all');
+      setQuickBanner('reduce');
+    } else {
+      setFilterAlert('all');
+      setQuickBanner(null);
+    }
+    setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 50);
+  }, [stockIntent]);
+
+  const showFeedback = (msg: string) => {
+    setFeedbackMsg(msg);
+    setTimeout(() => setFeedbackMsg((cur) => (cur === msg ? null : cur)), 3800);
+  };
 
   const activeProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -71,17 +127,24 @@ export const AdminStockView: React.FC<AdminStockViewProps> = ({
 
     setSaving(true);
     try {
-      await adjustProductStock({
-        productId: adjustModal.product.id,
+      const targetProd = adjustModal.product;
+      const res = await adjustProductStock({
+        productId: targetProd.id,
         mode: adjustModal.mode,
         quantity: val,
         reason,
         note,
         actorId,
+        actor,
       });
       setAdjustModal(null);
+      showFeedback(
+        res.newStock === 0
+          ? `Updated "${targetProd.name}" to 0 ${targetProd.unit} — automatically marked Out of Stock.`
+          : `Updated "${targetProd.name}" stock: ${res.previousStock} -> ${res.newStock} ${targetProd.unit}.`
+      );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Stock update failed.');
+      setError(formatReadableFirebaseError(err));
     } finally {
       setSaving(false);
     }
@@ -98,14 +161,16 @@ export const AdminStockView: React.FC<AdminStockViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 self-start sm:self-auto">
-          <button
-            type="button"
-            onClick={onAddProduct}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F5132] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c4228] min-h-[40px] whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            Add Product
-          </button>
+          {canAddProducts && (
+            <button
+              type="button"
+              onClick={onAddProduct}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F5132] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0c4228] min-h-[40px] whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              Add Product
+            </button>
+          )}
           <div className="inline-flex p-1 bg-slate-100 rounded-lg">
             <button
               type="button"
@@ -129,6 +194,46 @@ export const AdminStockView: React.FC<AdminStockViewProps> = ({
           </div>
         </div>
       </div>
+
+      {feedbackMsg && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900 flex items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-[#0F5132] shrink-0" />
+            {feedbackMsg}
+          </span>
+          <button type="button" onClick={() => setFeedbackMsg(null)} className="p-1">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {quickBanner && tab === 'controls' && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs flex items-center justify-between gap-3 ${
+            quickBanner === 'add'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+              : quickBanner === 'reduce'
+                ? 'border-amber-200 bg-amber-50 text-amber-950'
+                : 'border-red-200 bg-red-50 text-red-950'
+          }`}
+        >
+          <span>
+            {quickBanner === 'add'
+              ? 'Add Stock Mode: Search a product below and click "+ Add" to increase stock.'
+              : quickBanner === 'reduce'
+                ? 'Reduce Stock Mode: Search a product below and click "- Reduce" to deduct stock.'
+                : 'Showing Out-of-Stock items (0 quantity). Click "+ Add" on any item to restock.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setQuickBanner(null)}
+            className="p-1 opacity-75 hover:opacity-100"
+            aria-label="Dismiss mode banner"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Warning Summary */}
       {(lowCount > 0 || outCount > 0) && (
@@ -176,6 +281,7 @@ export const AdminStockView: React.FC<AdminStockViewProps> = ({
             <div className="relative flex-1 max-w-md">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
+                ref={searchInputRef}
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -239,31 +345,37 @@ export const AdminStockView: React.FC<AdminStockViewProps> = ({
                   </div>
 
                   <div className="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => openAdjust(p, 'add')}
-                      className="inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-50 border border-emerald-200 py-2 px-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 min-h-[40px]"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      Add
-                    </button>
-                    <button
-                      type="button"
-                      disabled={p.stock <= 0}
-                      onClick={() => openAdjust(p, 'reduce')}
-                      className="inline-flex items-center justify-center gap-1 rounded-lg bg-amber-50 border border-amber-200 py-2 px-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-40 min-h-[40px]"
-                    >
-                      <Minus className="w-3.5 h-3.5" />
-                      Reduce
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openAdjust(p, 'set')}
-                      className="inline-flex items-center justify-center gap-1 rounded-lg bg-white border border-slate-200 py-2 px-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 min-h-[40px]"
-                    >
-                      <Sliders className="w-3.5 h-3.5" />
-                      Edit
-                    </button>
+                    {canAddStock && (
+                      <button
+                        type="button"
+                        onClick={() => openAdjust(p, 'add')}
+                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-emerald-50 border border-emerald-200 py-2 px-2 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 min-h-[40px]"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Add
+                      </button>
+                    )}
+                    {canReduceStock && (
+                      <button
+                        type="button"
+                        disabled={p.stock <= 0}
+                        onClick={() => openAdjust(p, 'reduce')}
+                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-amber-50 border border-amber-200 py-2 px-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-40 min-h-[40px]"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                        Reduce
+                      </button>
+                    )}
+                    {canAddStock && canReduceStock && (
+                      <button
+                        type="button"
+                        onClick={() => openAdjust(p, 'set')}
+                        className="inline-flex items-center justify-center gap-1 rounded-lg bg-white border border-slate-200 py-2 px-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 min-h-[40px]"
+                      >
+                        <Sliders className="w-3.5 h-3.5" />
+                        Edit
+                      </button>
+                    )}
                   </div>
                 </div>
               );

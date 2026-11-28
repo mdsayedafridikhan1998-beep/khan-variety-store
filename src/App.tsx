@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   collection,
@@ -14,7 +14,9 @@ import { onMessage } from 'firebase/messaging';
 import { ClipboardList, ShoppingBag, Store, User as UserIcon } from 'lucide-react';
 import { auth, db, getFirebaseMessaging, PRIMARY_ADMIN_EMAIL } from './firebase';
 import type {
+  ActorAccessContext,
   AppNotification,
+  AuditLog,
   CartItem,
   Category,
   Expense,
@@ -22,21 +24,44 @@ import type {
   OfflineSale,
   Order,
   Product,
+  ProductUnitOption,
   ShopSettings,
+  TeamInvite,
+  TeamMember,
   UserProfile,
 } from './types';
 import { OperationType, handleFirestoreError } from './lib/firestoreError';
-import { DEFAULT_SHOP_SETTINGS, setActiveCurrencyCode } from './lib/format';
+import { APP_NAME, DEFAULT_SHOP_SETTINGS, setActiveCurrencyCode } from './lib/format';
+import {
+  formatReadableFirebaseError,
+  getCartItemKey,
+  getMaxPurchasablePacks,
+  resolveProductUnitSelection,
+} from './lib/productUnits';
+import {
+  ALL_PERMISSIONS_TRUE,
+  canAccessAdminTab,
+  getRoleDisplayLabel,
+  hasAnyPerm,
+  hasPerm,
+  normalizePermissions,
+} from './lib/permissions';
+import { checkAndActivatePendingInvite } from './lib/teamOperations';
+import { AppLogo } from './components/AppLogo';
 import { AuthModal } from './components/AuthModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import { StoreImage } from './components/StoreImage';
 import { StorefrontView } from './components/customer/StorefrontView';
 import { CartDrawer } from './components/customer/CartDrawer';
 import { CustomerOrdersView } from './components/customer/CustomerOrdersView';
 import { CustomerAccountView } from './components/customer/CustomerAccountView';
 import { AdminLayout } from './components/admin/AdminLayout';
-import { AdminDashboardView, type AdminTab } from './components/admin/AdminDashboardView';
+import {
+  AdminDashboardView,
+  type AdminTab,
+  type ProductsQuickMode,
+  type StockQuickMode,
+} from './components/admin/AdminDashboardView';
 import { AdminProductsView } from './components/admin/AdminProductsView';
 import { AdminStockView } from './components/admin/AdminStockView';
 import { AdminPOSView } from './components/admin/AdminPOSView';
@@ -47,6 +72,7 @@ import { AdminCustomersView } from './components/admin/AdminCustomersView';
 import { AdminNotificationsView } from './components/admin/AdminNotificationsView';
 import { AdminReportsView } from './components/admin/AdminReportsView';
 import { AdminSettingsView } from './components/admin/AdminSettingsView';
+import { AdminTeamView } from './components/admin/AdminTeamView';
 
 type CustomerTab = 'shop' | 'orders' | 'account';
 
@@ -60,6 +86,14 @@ export default function App() {
   const [customerTab, setCustomerTab] = useState<CustomerTab>('shop');
   const [adminTab, setAdminTab] = useState<AdminTab>('dashboard');
   const [quickAddProductNonce, setQuickAddProductNonce] = useState(0);
+  const [productsIntent, setProductsIntent] = useState<{ mode: ProductsQuickMode; nonce: number }>({
+    mode: 'active',
+    nonce: 0,
+  });
+  const [stockIntent, setStockIntent] = useState<{ mode: StockQuickMode; nonce: number }>({
+    mode: 'controls',
+    nonce: 0,
+  });
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
@@ -70,18 +104,26 @@ export default function App() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [customers, setCustomers] = useState<UserProfile[]>([]);
   const [transactions, setTransactions] = useState<InventoryTransaction[]>([]);
   const [offlineSales, setOfflineSales] = useState<OfflineSale[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [teamMember, setTeamMember] = useState<TeamMember | null>(null);
+  const [teamMemberLoaded, setTeamMemberLoaded] = useState(false);
+  const [teamInvites, setTeamInvites] = useState<TeamInvite[]>([]);
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  const isAdmin = Boolean(
+  const checkedInviteUidRef = useRef<string | null>(null);
+
+  const isPrimaryAdmin = Boolean(
     currentUser &&
       currentUser.emailVerified &&
-      currentUser.email === PRIMARY_ADMIN_EMAIL
+      (currentUser.email || '').toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase()
   );
 
   // Auth listener
@@ -90,13 +132,78 @@ export default function App() {
       setCurrentUser(user);
       setAuthReady(true);
       if (!user) {
+        checkedInviteUidRef.current = null;
         setUserProfile(null);
+        setTeamMember(null);
+        setTeamMemberLoaded(true);
         setNeedsProfileCompletion(false);
         setPanelMode('customer');
       }
     });
     return () => unsub();
   }, []);
+
+  // Live Team Member access & automatic invite activation listener
+  useEffect(() => {
+    if (!authReady || !currentUser || isPrimaryAdmin) {
+      setTeamMember(null);
+      setTeamMemberLoaded(true);
+      return;
+    }
+
+    setTeamMemberLoaded(false);
+    const memberRef = doc(db, 'teamMembers', currentUser.uid);
+    const unsub = onSnapshot(
+      memberRef,
+      (snap) => {
+        if (snap.exists()) {
+          setTeamMember(snap.data() as TeamMember);
+          setTeamMemberLoaded(true);
+        } else {
+          setTeamMember(null);
+          if (checkedInviteUidRef.current !== currentUser.uid) {
+            checkedInviteUidRef.current = currentUser.uid;
+            void checkAndActivatePendingInvite(currentUser).finally(() => {
+              setTeamMemberLoaded(true);
+            });
+          } else {
+            setTeamMemberLoaded(true);
+          }
+        }
+      },
+      () => {
+        setTeamMember(null);
+        setTeamMemberLoaded(true);
+      }
+    );
+
+    return () => unsub();
+  }, [authReady, currentUser, isPrimaryAdmin]);
+
+  const access = useMemo<ActorAccessContext | null>(() => {
+    if (!currentUser) return null;
+    if (isPrimaryAdmin) {
+      return {
+        uid: currentUser.uid,
+        name: userProfile?.fullName || currentUser.displayName || 'Shop Owner',
+        roleLabel: 'Super Admin',
+        isSuperAdmin: true,
+        permissions: ALL_PERMISSIONS_TRUE,
+      };
+    }
+    if (teamMember && teamMember.isActive) {
+      return {
+        uid: currentUser.uid,
+        name: teamMember.fullName,
+        roleLabel: getRoleDisplayLabel(teamMember.roleType, teamMember.customRoleLabel),
+        isSuperAdmin: false,
+        permissions: normalizePermissions(teamMember.permissions),
+      };
+    }
+    return null;
+  }, [currentUser, isPrimaryAdmin, teamMember, userProfile?.fullName]);
+
+  const hasAdminAccess = Boolean(access);
 
   // User profile listener & onboarding gate
   useEffect(() => {
@@ -109,38 +216,46 @@ export default function App() {
         if (snap.exists()) {
           setUserProfile(snap.data() as UserProfile);
           setNeedsProfileCompletion(false);
-          if (authModalOpen && !isAdmin) {
+          if (authModalOpen) {
             setAuthModalOpen(false);
           }
-        } else {
-          // Primary owner gets auto-provisioned profile; customers get onboarding modal
-          if (currentUser.emailVerified && currentUser.email === PRIMARY_ADMIN_EMAIL) {
-            try {
-              await setDoc(userRef, {
-                uid: currentUser.uid,
-                fullName: currentUser.displayName || 'Shop Owner',
-                mobile: DEFAULT_SHOP_SETTINGS.contact,
-                email: currentUser.email || '',
-                role: 'customer',
-                isBlocked: false,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-            } catch (err) {
-              handleFirestoreError(err, OperationType.CREATE, `users/${currentUser.uid}`);
-            }
-          } else {
-            setUserProfile(null);
-            setNeedsProfileCompletion(true);
-            setAuthModalOpen(true);
+        } else if (isPrimaryAdmin) {
+          try {
+            await setDoc(userRef, {
+              uid: currentUser.uid,
+              fullName: currentUser.displayName || 'Shop Owner',
+              mobile: DEFAULT_SHOP_SETTINGS.contact,
+              email: currentUser.email || '',
+              role: 'customer',
+              isBlocked: false,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            handleFirestoreError(err, OperationType.CREATE, `users/${currentUser.uid}`);
           }
+        } else if (teamMemberLoaded && !teamMember) {
+          setUserProfile(null);
+          setNeedsProfileCompletion(true);
+          setAuthModalOpen(true);
         }
       },
       (err) => handleFirestoreError(err, OperationType.GET, `users/${currentUser.uid}`)
     );
 
     return () => unsub();
-  }, [authReady, currentUser, isAdmin]);
+  }, [authReady, currentUser, isPrimaryAdmin, teamMemberLoaded, teamMember, authModalOpen]);
+
+  // Immediate session revocation & invalid tab fallback
+  useEffect(() => {
+    if (panelMode === 'admin' && authReady && teamMemberLoaded && !access) {
+      setPanelMode('customer');
+      setToastMsg('Your Owner Panel access has been revoked or deactivated.');
+      setTimeout(() => setToastMsg(null), 3800);
+    } else if (panelMode === 'admin' && access && !canAccessAdminTab(access, adminTab)) {
+      setAdminTab('dashboard');
+    }
+  }, [panelMode, authReady, teamMemberLoaded, access, adminTab]);
 
   // Public Shop Settings listener
   useEffect(() => {
@@ -149,9 +264,35 @@ export default function App() {
       (snap) => {
         if (snap.exists()) {
           const data = snap.data() as ShopSettings;
+          const resolvedShopName =
+            !data.shopName ||
+            data.shopName === 'KHAN VARIETY STORE' ||
+            data.shopName === 'AAHAN SHOP & GROCERY'
+              ? DEFAULT_SHOP_SETTINGS.shopName
+              : data.shopName;
+          const resolvedAddress =
+            !data.address || data.address === 'PAHARPUR MALLICK PARA'
+              ? DEFAULT_SHOP_SETTINGS.address
+              : data.address;
+          const resolvedContact =
+            !data.contact || data.contact === '9907382235'
+              ? DEFAULT_SHOP_SETTINGS.contact
+              : data.contact;
+          const resolvedPickup =
+            !data.pickupInstructions ||
+            data.pickupInstructions ===
+              'SHOP PICKUP ONLY. Please collect your order directly from KHAN VARIETY STORE. Payment must be made in cash when collecting your order.' ||
+            data.pickupInstructions ===
+              'SHOP PICKUP ONLY. Please collect your order directly from AAHAN SHOP & GROCERY. Payment must be made in cash when collecting your order.'
+              ? DEFAULT_SHOP_SETTINGS.pickupInstructions
+              : data.pickupInstructions;
           setShop({
             ...DEFAULT_SHOP_SETTINGS,
             ...data,
+            shopName: resolvedShopName,
+            address: resolvedAddress,
+            contact: resolvedContact,
+            pickupInstructions: resolvedPickup,
             customerNotifications: {
               ...DEFAULT_SHOP_SETTINGS.customerNotifications!,
               ...(data.customerNotifications || {}),
@@ -170,9 +311,10 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Keep global currency formatting synchronized with live shop settings
+  // Keep global currency formatting & document title synchronized
   useEffect(() => {
     setActiveCurrencyCode(shop.currencyCode);
+    document.title = APP_NAME;
   }, [shop.currencyCode]);
 
   // Public Categories listener
@@ -192,11 +334,43 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Products listener (admin sees all; public/customer sees published & non-archived)
+  const canReadFullProducts = Boolean(
+    access &&
+      (access.isSuperAdmin ||
+        hasAnyPerm(access, [
+          'viewProducts',
+          'addProducts',
+          'editProducts',
+          'deleteProducts',
+          'manageCategories',
+          'addStock',
+          'reduceStock',
+          'createOfflineSales',
+          'viewSalesReports',
+          'viewProfitReports',
+        ]))
+  );
+  const canReadAllOrders = Boolean(
+    access &&
+      (access.isSuperAdmin ||
+        hasAnyPerm(access, ['manageOrders', 'viewSalesReports', 'viewProfitReports']))
+  );
+  const canReadUsers = Boolean(access && hasPerm(access, 'manageCustomers'));
+  const canReadInventory = canReadFullProducts;
+  const canReadOfflineSales = Boolean(
+    access && hasAnyPerm(access, ['createOfflineSales', 'viewSalesReports', 'viewProfitReports'])
+  );
+  const canReadExpenses = Boolean(
+    access && hasAnyPerm(access, ['manageExpenses', 'viewProfitReports'])
+  );
+  const canReadNotifications = Boolean(access && hasPerm(access, 'manageNotifications'));
+
+  // Products listener (authorized admin/team with catalog/stock/POS/report access sees all; customer sees published & non-archived)
   useEffect(() => {
     setCatalogLoading(true);
-    const q = isAdmin
-      ? query(collection(db, 'products'), orderBy('name', 'asc'))
+    setCatalogError(null);
+    const q = canReadFullProducts
+      ? collection(db, 'products')
       : query(
           collection(db, 'products'),
           where('isPublished', '==', true),
@@ -205,46 +379,75 @@ export default function App() {
     const unsub = onSnapshot(
       q,
       (snap) => {
-        const list = snap.docs.map((d) => d.data() as Product);
+        const list = snap.docs.map((d) => {
+          const raw = d.data() as Partial<Product>;
+          return {
+            ...raw,
+            id: raw.id || d.id,
+            name: raw.name || 'Unnamed Product',
+            categoryId: raw.categoryId || 'general',
+            categoryName: raw.categoryName || 'General',
+            description: raw.description || '',
+            imageUrl: raw.imageUrl || '',
+            sellingPrice: Number(raw.sellingPrice ?? 0),
+            purchaseCost: Number(raw.purchaseCost ?? 0),
+            stock: Number(raw.stock ?? 0),
+            lowStockThreshold: Number(raw.lowStockThreshold ?? 0),
+            unit: raw.unit || 'Piece',
+            isPublished: raw.isPublished !== false,
+            isArchived: Boolean(raw.isArchived),
+            isFeatured: Boolean(raw.isFeatured),
+            displayOrder: Number.isFinite(raw.displayOrder) ? Number(raw.displayOrder) : 9999,
+          } as Product;
+        });
         list.sort((a, b) => {
           const orderDiff = (a.displayOrder ?? 9999) - (b.displayOrder ?? 9999);
           if (orderDiff !== 0) return orderDiff;
-          return a.name.localeCompare(b.name);
+          return (a.name || '').localeCompare(b.name || '');
         });
         setProducts(list);
+        setCatalogError(null);
         setCatalogLoading(false);
       },
       (err) => {
         setCatalogLoading(false);
-        handleFirestoreError(err, OperationType.LIST, 'products');
+        setCatalogError(formatReadableFirebaseError(err));
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'products');
+        } catch {
+          // Already surfaced cleanly via catalogError
+        }
       }
     );
     return () => unsub();
-  }, [isAdmin]);
+  }, [canReadFullProducts]);
 
-  // Sync live product stock/price changes into active cart
+  // Sync live product stock/price/unit changes into active cart
   useEffect(() => {
     setCart((prev) =>
-      prev
-        .map((item) => {
-          const fresh = products.find((p) => p.id === item.product.id);
-          if (!fresh || !fresh.isPublished || fresh.isArchived || fresh.stock <= 0) return null;
-          return {
-            product: fresh,
-            quantity: Math.min(item.quantity, fresh.stock),
-          };
-        })
-        .filter((x): x is CartItem => x !== null)
+      prev.reduce<CartItem[]>((acc, item) => {
+        const fresh = products.find((p) => p.id === item.product.id);
+        if (!fresh || !fresh.isPublished || fresh.isArchived || fresh.stock <= 0) return acc;
+        const resolvedUnit = resolveProductUnitSelection(fresh, item.selectedUnit?.id);
+        const maxPacks = getMaxPurchasablePacks(fresh.stock, resolvedUnit);
+        if (maxPacks <= 0) return acc;
+        acc.push({
+          product: fresh,
+          selectedUnit: resolvedUnit,
+          quantity: Math.min(item.quantity, maxPacks),
+        });
+        return acc;
+      }, [])
     );
   }, [products]);
 
-  // Orders listener (auth-gated)
+  // Orders listener (permission-gated)
   useEffect(() => {
     if (!authReady || !currentUser) {
       setOrders([]);
       return;
     }
-    const q = isAdmin
+    const q = canReadAllOrders
       ? query(collection(db, 'orders'), orderBy('createdAt', 'desc'))
       : query(collection(db, 'orders'), where('customerId', '==', currentUser.uid));
 
@@ -262,57 +465,98 @@ export default function App() {
       (err) => handleFirestoreError(err, OperationType.LIST, 'orders')
     );
     return () => unsub();
-  }, [authReady, currentUser, isAdmin]);
+  }, [authReady, currentUser, canReadAllOrders]);
 
-  // Admin-only collections listeners
+  // Permission-gated admin collections listeners
   useEffect(() => {
-    if (!authReady || !isAdmin) {
+    if (!authReady || !canReadUsers) {
       setCustomers([]);
-      setTransactions([]);
-      setOfflineSales([]);
-      setExpenses([]);
-      setNotifications([]);
       return;
     }
-
-    const unsubUsers = onSnapshot(
+    return onSnapshot(
       collection(db, 'users'),
       (snap) => setCustomers(snap.docs.map((d) => d.data() as UserProfile)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'users')
     );
+  }, [authReady, canReadUsers]);
 
-    const unsubInv = onSnapshot(
+  useEffect(() => {
+    if (!authReady || !canReadInventory) {
+      setTransactions([]);
+      return;
+    }
+    return onSnapshot(
       query(collection(db, 'inventoryTransactions'), orderBy('createdAt', 'desc')),
       (snap) => setTransactions(snap.docs.map((d) => d.data() as InventoryTransaction)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'inventoryTransactions')
     );
+  }, [authReady, canReadInventory]);
 
-    const unsubPos = onSnapshot(
+  useEffect(() => {
+    if (!authReady || !canReadOfflineSales) {
+      setOfflineSales([]);
+      return;
+    }
+    return onSnapshot(
       query(collection(db, 'offlineSales'), orderBy('createdAt', 'desc')),
       (snap) => setOfflineSales(snap.docs.map((d) => d.data() as OfflineSale)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'offlineSales')
     );
+  }, [authReady, canReadOfflineSales]);
 
-    const unsubExp = onSnapshot(
+  useEffect(() => {
+    if (!authReady || !canReadExpenses) {
+      setExpenses([]);
+      return;
+    }
+    return onSnapshot(
       query(collection(db, 'expenses'), orderBy('createdAt', 'desc')),
       (snap) => setExpenses(snap.docs.map((d) => d.data() as Expense)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'expenses')
     );
+  }, [authReady, canReadExpenses]);
 
-    const unsubNotifs = onSnapshot(
+  useEffect(() => {
+    if (!authReady || !canReadNotifications) {
+      setNotifications([]);
+      return;
+    }
+    return onSnapshot(
       query(collection(db, 'notifications'), orderBy('createdAt', 'desc')),
       (snap) => setNotifications(snap.docs.map((d) => d.data() as AppNotification)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'notifications')
     );
+  }, [authReady, canReadNotifications]);
 
+  // Super Admin-only Team Access & Audit Log listeners
+  useEffect(() => {
+    if (!authReady || !isPrimaryAdmin) {
+      setTeamInvites([]);
+      setTeamMembers([]);
+      setAuditLogs([]);
+      return;
+    }
+    const unsubInvites = onSnapshot(
+      query(collection(db, 'teamInvites'), orderBy('createdAt', 'desc')),
+      (snap) => setTeamInvites(snap.docs.map((d) => d.data() as TeamInvite)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'teamInvites')
+    );
+    const unsubMembers = onSnapshot(
+      query(collection(db, 'teamMembers'), orderBy('createdAt', 'desc')),
+      (snap) => setTeamMembers(snap.docs.map((d) => d.data() as TeamMember)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'teamMembers')
+    );
+    const unsubLogs = onSnapshot(
+      query(collection(db, 'auditLogs'), orderBy('createdAt', 'desc')),
+      (snap) => setAuditLogs(snap.docs.map((d) => d.data() as AuditLog)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'auditLogs')
+    );
     return () => {
-      unsubUsers();
-      unsubInv();
-      unsubPos();
-      unsubExp();
-      unsubNotifs();
+      unsubInvites();
+      unsubMembers();
+      unsubLogs();
     };
-  }, [authReady, isAdmin]);
+  }, [authReady, isPrimaryAdmin]);
 
   // Foreground FCM push listener
   useEffect(() => {
@@ -320,7 +564,7 @@ export default function App() {
     void getFirebaseMessaging().then((messaging) => {
       if (!messaging || !active) return;
       onMessage(messaging, (payload) => {
-        const title = payload.notification?.title || 'KHAN VARIETY STORE';
+        const title = payload.notification?.title || APP_NAME;
         const body = payload.notification?.body || '';
         setToastMsg(`${title}: ${body}`);
         setTimeout(() => setToastMsg(null), 5000);
@@ -336,28 +580,42 @@ export default function App() {
     setTimeout(() => setToastMsg((cur) => (cur === msg ? null : cur)), 2800);
   };
 
-  const handleAddToCart = (product: Product, qty = 1) => {
-    if (product.stock <= 0) return;
+  const handleAddToCart = (product: Product, qty = 1, selectedUnit?: ProductUnitOption) => {
+    const unitOpt = resolveProductUnitSelection(product, selectedUnit?.id);
+    const maxPacks = getMaxPurchasablePacks(product.stock, unitOpt);
+    if (maxPacks <= 0) return;
+
+    const targetKey = getCartItemKey(product.id, unitOpt);
     setCart((prev) => {
-      const existing = prev.find((i) => i.product.id === product.id);
+      const existing = prev.find((i) => getCartItemKey(i.product.id, i.selectedUnit) === targetKey);
       if (existing) {
-        const nextQty = Math.min(existing.quantity + qty, product.stock);
-        return prev.map((i) => (i.product.id === product.id ? { ...i, quantity: nextQty } : i));
+        const nextQty = Math.min(existing.quantity + qty, maxPacks);
+        return prev.map((i) =>
+          getCartItemKey(i.product.id, i.selectedUnit) === targetKey
+            ? { ...i, product, selectedUnit: unitOpt, quantity: nextQty }
+            : i
+        );
       }
-      return [...prev, { product, quantity: Math.min(qty, product.stock) }];
+      return [...prev, { product, selectedUnit: unitOpt, quantity: Math.min(qty, maxPacks) }];
     });
-    showToast(`Added ${product.name} to cart`);
+    showToast(`Added ${product.name} (${unitOpt.label}) to cart`);
   };
 
-  const handleUpdateCartQty = (productId: string, qty: number) => {
+  const handleUpdateCartQty = (productId: string, qty: number, unitOptionId?: string) => {
+    const targetKey = getCartItemKey(productId, unitOptionId);
     if (qty <= 0) {
-      setCart((prev) => prev.filter((i) => i.product.id !== productId));
+      setCart((prev) =>
+        prev.filter((i) => getCartItemKey(i.product.id, i.selectedUnit) !== targetKey)
+      );
       return;
     }
     setCart((prev) =>
-      prev.map((i) =>
-        i.product.id === productId ? { ...i, quantity: Math.min(qty, i.product.stock) } : i
-      )
+      prev.map((i) => {
+        if (getCartItemKey(i.product.id, i.selectedUnit) !== targetKey) return i;
+        const unitOpt = resolveProductUnitSelection(i.product, i.selectedUnit?.id);
+        const maxPacks = Math.max(1, getMaxPurchasablePacks(i.product.stock, unitOpt));
+        return { ...i, selectedUnit: unitOpt, quantity: Math.min(qty, maxPacks) };
+      })
     );
   };
 
@@ -365,18 +623,37 @@ export default function App() {
   const adminPendingCount = orders.filter((o) => o.status === 'Pending').length;
   const adminUnreadNotifs = notifications.filter((n) => n.recipientRole === 'admin' && !n.isRead).length;
 
-  // Render Super Admin / Shop Owner Panel
-  if (panelMode === 'admin' && isAdmin && currentUser) {
+  // Branded Loading Splash Screen
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#FAF9F6] flex flex-col items-center justify-center p-6 text-center">
+        <AppLogo size="xl" className="rounded-2xl shadow-md" />
+        <h1 className="mt-5 text-2xl font-bold tracking-tight text-stone-900 font-display">
+          {APP_NAME}
+        </h1>
+        <p className="mt-1.5 text-sm text-stone-500">Loading store &amp; account...</p>
+        <div className="mt-5 w-36 h-1.5 rounded-full bg-stone-200 overflow-hidden">
+          <div className="h-full w-1/2 bg-[#0F5132] rounded-full animate-pulse" />
+        </div>
+      </div>
+    );
+  }
+
+  // Render Super Admin / Authorized Team Owner Panel
+  if (panelMode === 'admin' && access && currentUser && canAccessAdminTab(access, adminTab)) {
     return (
       <>
         <AdminLayout
           activeTab={adminTab}
           onSelectTab={(tab) => {
             setQuickAddProductNonce(0);
+            setProductsIntent((prev) => ({ mode: 'active', nonce: tab === 'products' ? prev.nonce + 1 : 0 }));
+            setStockIntent((prev) => ({ mode: 'controls', nonce: tab === 'stock' ? prev.nonce + 1 : 0 }));
             setAdminTab(tab);
           }}
           onExitAdmin={() => setPanelMode('customer')}
           shop={shop}
+          access={access}
           pendingOrdersCount={adminPendingCount}
           unreadNotificationsCount={adminUnreadNotifs}
         >
@@ -390,6 +667,7 @@ export default function App() {
               transactions={transactions}
               notifications={notifications.filter((n) => n.recipientRole === 'admin')}
               actorId={currentUser.uid}
+              access={access}
               onNavigate={(tab) => {
                 setQuickAddProductNonce(0);
                 setAdminTab(tab);
@@ -397,6 +675,16 @@ export default function App() {
               onQuickAddProduct={() => {
                 setAdminTab('products');
                 setQuickAddProductNonce((n) => n + 1);
+                setProductsIntent((prev) => ({ mode: 'add', nonce: prev.nonce + 1 }));
+              }}
+              onQuickProductsMode={(mode) => {
+                setQuickAddProductNonce(0);
+                setAdminTab('products');
+                setProductsIntent((prev) => ({ mode, nonce: prev.nonce + 1 }));
+              }}
+              onQuickStockMode={(mode) => {
+                setAdminTab('stock');
+                setStockIntent((prev) => ({ mode, nonce: prev.nonce + 1 }));
               }}
             />
           )}
@@ -406,20 +694,29 @@ export default function App() {
               offlineSales={offlineSales}
               shop={shop}
               actorId={currentUser.uid}
+              access={access}
             />
           )}
           {adminTab === 'orders' && (
-            <AdminOrdersView orders={orders} shop={shop} actorId={currentUser.uid} />
+            <AdminOrdersView orders={orders} shop={shop} actorId={currentUser.uid} access={access} />
           )}
           {adminTab === 'products' && (
             <AdminProductsView
               products={products}
+              catalogError={catalogError}
               categories={categories}
               orders={orders}
               offlineSales={offlineSales}
+              shop={shop}
               actorId={currentUser.uid}
+              access={access}
               defaultLowStockThreshold={shop.defaultLowStockThreshold}
               quickAddNonce={quickAddProductNonce}
+              productsIntent={productsIntent}
+              onOpenStockControl={(mode) => {
+                setAdminTab('stock');
+                setStockIntent((prev) => ({ mode, nonce: prev.nonce + 1 }));
+              }}
             />
           )}
           {adminTab === 'stock' && (
@@ -427,14 +724,22 @@ export default function App() {
               products={products}
               transactions={transactions}
               actorId={currentUser.uid}
+              access={access}
+              stockIntent={stockIntent}
               onAddProduct={() => {
                 setAdminTab('products');
                 setQuickAddProductNonce((n) => n + 1);
+                setProductsIntent((prev) => ({ mode: 'add', nonce: prev.nonce + 1 }));
               }}
             />
           )}
           {adminTab === 'cash' && (
-            <AdminCashView orders={orders} offlineSales={offlineSales} actorId={currentUser.uid} />
+            <AdminCashView
+              orders={orders}
+              offlineSales={offlineSales}
+              actorId={currentUser.uid}
+              access={access}
+            />
           )}
           {adminTab === 'expenses' && (
             <AdminExpensesView
@@ -442,15 +747,17 @@ export default function App() {
               orders={orders}
               offlineSales={offlineSales}
               actorId={currentUser.uid}
+              access={access}
             />
           )}
           {adminTab === 'customers' && (
-            <AdminCustomersView customers={customers} orders={orders} />
+            <AdminCustomersView customers={customers} orders={orders} access={access} />
           )}
           {adminTab === 'notifications' && (
             <AdminNotificationsView
               notifications={notifications.filter((n) => n.recipientRole === 'admin')}
               ownerUid={currentUser.uid}
+              access={access}
             />
           )}
           {adminTab === 'reports' && (
@@ -460,10 +767,25 @@ export default function App() {
               expenses={expenses}
               products={products}
               shop={shop}
+              access={access}
             />
           )}
           {adminTab === 'settings' && (
-            <AdminSettingsView shop={shop} categories={categories} products={products} />
+            <AdminSettingsView
+              shop={shop}
+              categories={categories}
+              products={products}
+              access={access}
+            />
+          )}
+          {adminTab === 'team' && isPrimaryAdmin && (
+            <AdminTeamView
+              invites={teamInvites}
+              members={teamMembers}
+              auditLogs={auditLogs}
+              actor={{ uid: access.uid, name: access.name, roleLabel: access.roleLabel }}
+              shopName={shop.shopName}
+            />
           )}
         </AdminLayout>
         <OfflineIndicator />
@@ -477,23 +799,21 @@ export default function App() {
       {/* Strict 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-stone-200">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark + Optional Logo */}
+          {/* Zone 1: Single-line App Brand + Editable Shop Name */}
           <button
             type="button"
             onClick={() => setCustomerTab('shop')}
-            className="flex items-center gap-2.5 text-base sm:text-lg font-bold tracking-tight text-stone-900 whitespace-nowrap shrink-0 font-display min-w-0"
+            className="flex items-center gap-2.5 text-left shrink-0 min-w-0"
           >
-            {shop.logoUrl && (
-              <span className="w-8 h-8 rounded-lg overflow-hidden border border-stone-200 bg-stone-100 shrink-0">
-                <StoreImage
-                  src={shop.logoUrl}
-                  alt={shop.shopName}
-                  fallbackLabel={shop.shopName}
-                  className="w-full h-full object-cover"
-                />
+            <AppLogo size="sm" />
+            <span className="flex flex-col min-w-0 leading-tight">
+              <span className="text-sm sm:text-base font-bold tracking-tight text-stone-900 whitespace-nowrap font-display">
+                {APP_NAME}
               </span>
-            )}
-            <span className="truncate">{shop.shopName}</span>
+              <span className="text-[11px] font-medium text-stone-500 truncate max-w-[155px] sm:max-w-[240px]">
+                {shop.shopName}
+              </span>
+            </span>
           </button>
 
           {/* Zone 2: Clean Text Navigation Links */}
@@ -525,13 +845,13 @@ export default function App() {
             >
               {userProfile ? 'Account' : 'Sign In'}
             </button>
-            {isAdmin && (
+            {hasAdminAccess && (
               <button
                 type="button"
                 onClick={() => setPanelMode('admin')}
                 className="whitespace-nowrap shrink-0 text-[#0F5132] font-semibold hover:underline"
               >
-                Owner Panel
+                {access?.isSuperAdmin ? 'Owner Panel' : 'Control Panel'}
               </button>
             )}
           </nav>
@@ -577,7 +897,9 @@ export default function App() {
         {customerTab === 'account' && (
           <CustomerAccountView
             userProfile={userProfile}
-            isAdmin={isAdmin}
+            shopName={shop.shopName}
+            isAdmin={hasAdminAccess}
+            roleLabel={access?.roleLabel}
             onRequireAuth={() => setAuthModalOpen(true)}
             onEnterAdminPanel={() => setPanelMode('admin')}
           />
@@ -587,11 +909,16 @@ export default function App() {
       {/* Clean Footer */}
       <footer className="border-t border-stone-200 bg-white py-8 px-4 sm:px-6 lg:px-8 mt-auto mb-16 lg:mb-0">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs text-stone-500">
-          <div>
-            <p className="font-semibold text-stone-900">{shop.shopName}</p>
-            <p className="mt-0.5">
-              {shop.address} · Contact: {shop.contact} · Shop Pickup Only (Cash on Pickup)
-            </p>
+          <div className="flex items-center gap-3">
+            <AppLogo size="xs" />
+            <div>
+              <p className="font-semibold text-stone-900">
+                {APP_NAME} <span className="font-normal text-stone-500">· {shop.shopName}</span>
+              </p>
+              <p className="mt-0.5">
+                {shop.address} · Contact: {shop.contact} · Shop Pickup Only (Cash on Pickup)
+              </p>
+            </div>
           </div>
           <div className="flex items-center gap-3">
             <PWAInstallButton variant="compact" />
@@ -658,7 +985,13 @@ export default function App() {
         shop={shop}
         userProfile={userProfile}
         onUpdateQty={handleUpdateCartQty}
-        onRemoveItem={(pid) => setCart((prev) => prev.filter((i) => i.product.id !== pid))}
+        onRemoveItem={(pid, unitId) =>
+          setCart((prev) =>
+            prev.filter(
+              (i) => getCartItemKey(i.product.id, i.selectedUnit) !== getCartItemKey(pid, unitId)
+            )
+          )
+        }
         onClearCart={() => setCart([])}
         onRequireAuth={() => {
           setCartOpen(false);

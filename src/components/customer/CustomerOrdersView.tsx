@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Check, Clock, PackageCheck, ShoppingBag, X } from 'lucide-react';
 import type { Order, OrderStatus, ShopSettings } from '../../types';
 import { formatCurrency, formatDateTime } from '../../lib/format';
+import { formatReadableFirebaseError } from '../../lib/productUnits';
 import { cancelCustomerOrder } from '../../lib/storeOperations';
 
 interface CustomerOrdersViewProps {
@@ -44,7 +45,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
       await cancelCustomerOrder(order);
       setSelectedOrder(null);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to cancel order.');
+      setError(formatReadableFirebaseError(err));
     } finally {
       setCancellingId(null);
     }
@@ -174,7 +175,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
                     {order.items.slice(0, 3).map((item, idx) => (
                       <div key={idx} className="flex justify-between gap-2">
                         <span className="truncate">
-                          {item.productName} × {item.quantity} {item.unit}
+                          {item.productName} × {item.quantity} {item.unitLabel || item.unit}
                         </span>
                         <span className="font-mono tabular-nums shrink-0">
                           {formatCurrency(item.lineTotal)}
@@ -266,7 +267,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
                       <div>
                         <p className="font-medium text-stone-900">{item.productName}</p>
                         <p className="text-xs text-stone-500 font-mono tabular-nums">
-                          {item.quantity} {item.unit} × {formatCurrency(item.sellingPrice)}
+                          {item.quantity} × {item.unitLabel || item.unit} @ {formatCurrency(item.sellingPrice)}
                         </p>
                       </div>
                       <span className="font-mono font-semibold tabular-nums text-stone-900">

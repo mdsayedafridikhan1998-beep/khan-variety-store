@@ -10,6 +10,8 @@ import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { AlertCircle, CheckCircle2, Phone, ShieldCheck, X } from 'lucide-react';
 import { auth, db, googleProvider } from '../firebase';
 import { OperationType, handleFirestoreError } from '../lib/firestoreError';
+import { APP_NAME } from '../lib/format';
+import { AppLogo } from './AppLogo';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -203,15 +205,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
       <div className="w-full max-w-md rounded-2xl bg-white border border-stone-200 shadow-xl overflow-hidden">
         <div className="flex items-center justify-between px-6 py-4 border-b border-stone-100">
-          <div>
-            <h2 className="text-lg font-semibold text-stone-900">
-              {needsProfileCompletion ? 'Complete Customer Profile' : `Welcome to ${shopName}`}
-            </h2>
-            <p className="text-xs text-stone-500 mt-0.5">
-              {needsProfileCompletion
-                ? 'Enter your name & mobile number for store pickup updates'
-                : 'Sign in or create an account to place pickup orders'}
-            </p>
+          <div className="flex items-center gap-3 min-w-0">
+            <AppLogo size="sm" />
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-semibold text-stone-900 truncate">
+                {needsProfileCompletion ? 'Complete Customer Profile' : `Welcome to ${APP_NAME}`}
+              </h2>
+              <p className="text-xs text-stone-500 mt-0.5 truncate">
+                {needsProfileCompletion
+                  ? `${APP_NAME} · Save name & mobile for ${shopName}`
+                  : `Sign in or create your account for ${shopName}`}
+              </p>
+            </div>
           </div>
           {!needsProfileCompletion && (
             <button
@@ -305,7 +310,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     authTab === 'google' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
                   }`}
                 >
-                  Google / Owner Login
+                  Google / Team Login
                 </button>
               </div>
 
@@ -348,6 +353,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       <Phone className="w-4 h-4" />
                       {loading ? 'Sending OTP...' : 'Send Verification OTP'}
                     </button>
+                    <p className="text-[11px] text-stone-500 text-center">
+                      Invited team members using mobile OTP will activate Owner Panel access automatically after verifying.
+                    </p>
                   </form>
                 ) : (
                   <form onSubmit={handleVerifyOtp} className="space-y-4">
@@ -386,7 +394,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               ) : (
                 <div className="space-y-4">
                   <p className="text-xs text-stone-600 leading-relaxed">
-                    Sign in securely with Google. Shop owners should use their authorized store email to unlock the Super Admin Dashboard.
+                    Sign in securely with Google to {APP_NAME}. Invited staff, managers, and the shop owner will automatically unlock the Control Panel for {shopName}.
                   </p>
                   <button
                     type="button"
@@ -407,8 +415,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   className="text-xs text-stone-500 hover:text-stone-800"
                 >
                   {authTab === 'otp'
-                    ? 'Prefer Google Sign-In or Shop Owner Login?'
-                    : 'Register using Mobile Number OTP instead'}
+                    ? 'Prefer Google Sign-In or Owner / Team Login?'
+                    : 'Register or activate invite using Mobile OTP instead'}
                 </button>
               </div>
             </>

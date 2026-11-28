@@ -12,6 +12,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidInviteId(id) {
+      return id is string && id.size() >= 5 && id.size() <= 160 && id.matches('^(email|phone):[a-zA-Z0-9_.+\\-@]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -36,6 +40,46 @@ service cloud.firestore {
       return isSignedIn() &&
         request.auth.token.email_verified == true &&
         request.auth.token.email == 'mdsayedafridikhan1998@gmail.com';
+    }
+
+    function hasActiveMemberDoc() {
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/teamMembers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.isActive == true;
+    }
+
+    function hasPerm(perm) {
+      return isPrimaryAdmin() ||
+        (hasActiveMemberDoc() &&
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions[perm] == true);
+    }
+
+    function hasAnyProductPerm() {
+      return isPrimaryAdmin() || (
+        hasActiveMemberDoc() && (
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.viewProducts == true ||
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.addProducts == true ||
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.editProducts == true ||
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.deleteProducts == true ||
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.manageCategories == true ||
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.addStock == true ||
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.reduceStock == true ||
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.createOfflineSales == true ||
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.viewSalesReports == true ||
+          get(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.permissions.viewProfitReports == true
+        )
+      );
+    }
+
+    function matchesMyInviteId(inviteId) {
+      return isVerifiedUser() && (
+        (request.auth.token.email_verified == true &&
+          'email' in request.auth.token &&
+          inviteId == ('email:' + request.auth.token.email.lower())) ||
+        ('phone_number' in request.auth.token &&
+          request.auth.token.phone_number != null &&
+          inviteId == ('phone:' + request.auth.token.phone_number))
+      );
     }
 
     function isAdmin() {
@@ -71,6 +115,97 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidTeamPermissions(perms) {
+      return perms is map &&
+        perms.keys().hasAll([
+          'viewProducts', 'addProducts', 'editProducts', 'deleteProducts',
+          'uploadPhotos', 'manageCategories', 'addStock', 'reduceStock',
+          'manageOrders', 'manageCustomers', 'createOfflineSales', 'manageExpenses',
+          'viewSalesReports', 'viewProfitReports', 'manageShopSettings', 'manageNotifications'
+        ]) &&
+        perms.keys().hasOnly([
+          'viewProducts', 'addProducts', 'editProducts', 'deleteProducts',
+          'uploadPhotos', 'manageCategories', 'addStock', 'reduceStock',
+          'manageOrders', 'manageCustomers', 'createOfflineSales', 'manageExpenses',
+          'viewSalesReports', 'viewProfitReports', 'manageShopSettings', 'manageNotifications'
+        ]) &&
+        perms.viewProducts is bool &&
+        perms.addProducts is bool &&
+        perms.editProducts is bool &&
+        perms.deleteProducts is bool &&
+        perms.uploadPhotos is bool &&
+        perms.manageCategories is bool &&
+        perms.addStock is bool &&
+        perms.reduceStock is bool &&
+        perms.manageOrders is bool &&
+        perms.manageCustomers is bool &&
+        perms.createOfflineSales is bool &&
+        perms.manageExpenses is bool &&
+        perms.viewSalesReports is bool &&
+        perms.viewProfitReports is bool &&
+        perms.manageShopSettings is bool &&
+        perms.manageNotifications is bool;
+    }
+
+    function isValidTeamInvite(data) {
+      return data.keys().hasAll(['id', 'fullName', 'contactType', 'roleType', 'permissions', 'status', 'invitedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'fullName', 'contactType', 'email', 'phone',
+          'roleType', 'customRoleLabel', 'permissions', 'status',
+          'acceptedUid', 'invitedBy', 'acceptedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidInviteId(data.id) &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100 &&
+        data.contactType in ['email', 'phone'] &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 150)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 24)) &&
+        data.roleType in ['Manager', 'Staff', 'Custom'] &&
+        (!('customRoleLabel' in data) || (data.customRoleLabel is string && data.customRoleLabel.size() <= 40)) &&
+        isValidTeamPermissions(data.permissions) &&
+        data.status in ['Pending', 'Accepted', 'Disabled'] &&
+        (!('acceptedUid' in data) || (data.acceptedUid is string && data.acceptedUid.size() <= 128)) &&
+        isValidId(data.invitedBy) &&
+        (!('acceptedAt' in data) || data.acceptedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeamMember(data) {
+      return data.keys().hasAll(['uid', 'inviteId', 'fullName', 'roleType', 'permissions', 'isActive', 'invitedBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'inviteId', 'fullName', 'email', 'phone',
+          'roleType', 'customRoleLabel', 'permissions', 'isActive',
+          'invitedBy', 'lastActiveAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        isValidInviteId(data.inviteId) &&
+        data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 100 &&
+        (!('email' in data) || (data.email is string && data.email.size() <= 150)) &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 24)) &&
+        data.roleType in ['Manager', 'Staff', 'Custom'] &&
+        (!('customRoleLabel' in data) || (data.customRoleLabel is string && data.customRoleLabel.size() <= 40)) &&
+        isValidTeamPermissions(data.permissions) &&
+        data.isActive is bool &&
+        isValidId(data.invitedBy) &&
+        (!('lastActiveAt' in data) || data.lastActiveAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'action', 'summary', 'actorUid', 'actorName', 'actorRole', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'action', 'summary', 'actorUid', 'actorName', 'actorRole', 'targetId', 'targetName', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 60 &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300 &&
+        isValidId(data.actorUid) &&
+        data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 100 &&
+        data.actorRole is string && data.actorRole.size() >= 1 && data.actorRole.size() <= 50 &&
+        (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 160)) &&
+        (!('targetName' in data) || (data.targetName is string && data.targetName.size() <= 120)) &&
+        data.createdAt is timestamp;
+    }
+
     function isValidCategory(data) {
       return data.keys().hasAll(['id', 'name', 'sortOrder', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['id', 'name', 'description', 'sortOrder', 'createdAt', 'updatedAt']) &&
@@ -84,17 +219,20 @@ service cloud.firestore {
 
     function isValidProduct(data) {
       return data.keys().hasAll(['id', 'name', 'categoryId', 'categoryName', 'sellingPrice', 'purchaseCost', 'stock', 'lowStockThreshold', 'unit', 'isPublished', 'isArchived', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'name', 'description', 'categoryId', 'categoryName', 'sellingPrice', 'purchaseCost', 'stock', 'lowStockThreshold', 'unit', 'imageUrl', 'isPublished', 'isArchived', 'isFeatured', 'displayOrder', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'description', 'barcode', 'otherDetails', 'categoryId', 'categoryName', 'sellingPrice', 'purchaseCost', 'stock', 'lowStockThreshold', 'unit', 'unitPrices', 'imageUrl', 'isPublished', 'isArchived', 'isFeatured', 'displayOrder', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         (!('description' in data) || (data.description is string && data.description.size() <= 1000)) &&
+        (!('barcode' in data) || (data.barcode is string && data.barcode.size() <= 80)) &&
+        (!('otherDetails' in data) || (data.otherDetails is string && data.otherDetails.size() <= 500)) &&
         isValidId(data.categoryId) &&
         data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 60 &&
         data.sellingPrice is number && data.sellingPrice >= 0 && data.sellingPrice <= 10000000 &&
         data.purchaseCost is number && data.purchaseCost >= 0 && data.purchaseCost <= 10000000 &&
         data.stock is number && data.stock >= 0 && data.stock <= 10000000 &&
         data.lowStockThreshold is number && data.lowStockThreshold >= 0 && data.lowStockThreshold <= 100000 &&
-        data.unit in ['Piece', 'KG', 'Gram', 'Litre', 'Packet', 'Box', 'Dozen'] &&
+        data.unit in ['Piece', 'KG', 'Gram', 'ML', 'Litre', 'Packet', 'Box', 'Dozen'] &&
+        (!('unitPrices' in data) || (data.unitPrices is list && data.unitPrices.size() <= 12 && (data.unitPrices.size() == 0 || data.unitPrices[0] is map))) &&
         (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 2048)) &&
         data.isPublished is bool &&
         data.isArchived is bool &&
@@ -231,10 +369,108 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    // Team Invites (Super Admin manages; invited users can read/accept their exact deterministic ID)
+    match /teamInvites/{inviteId} {
+      allow get: if isValidInviteId(inviteId) && (isPrimaryAdmin() || matchesMyInviteId(inviteId));
+      allow list: if isPrimaryAdmin();
+      allow create: if isValidInviteId(inviteId) &&
+        isPrimaryAdmin() &&
+        isValidTeamInvite(incoming()) &&
+        incoming().id == inviteId &&
+        incoming().invitedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidInviteId(inviteId) &&
+        isValidTeamInvite(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().contactType == existing().contactType &&
+        incoming().invitedBy == existing().invitedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isVerifiedUser() &&
+            matchesMyInviteId(inviteId) &&
+            existing().status == 'Pending' &&
+            incoming().status == 'Accepted' &&
+            incoming().acceptedUid == request.auth.uid &&
+            incoming().acceptedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedUid', 'acceptedAt', 'updatedAt']) &&
+            existsAfter(/databases/$(database)/documents/teamMembers/$(request.auth.uid))
+          )
+        );
+      allow delete: if isValidInviteId(inviteId) && isPrimaryAdmin();
+    }
+
+    // Activated Team Members (Keyed by Firebase UID; immediate live enforcement)
+    match /teamMembers/{memberId} {
+      allow get: if isValidId(memberId) && (isPrimaryAdmin() || (isVerifiedUser() && isOwner(memberId)));
+      allow list: if isPrimaryAdmin();
+      allow create: if isValidId(memberId) &&
+        isVerifiedUser() &&
+        isValidTeamMember(incoming()) &&
+        incoming().uid == memberId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          (isPrimaryAdmin() && incoming().invitedBy == request.auth.uid) ||
+          (
+            isOwner(memberId) &&
+            incoming().isActive == true &&
+            isValidInviteId(incoming().inviteId) &&
+            matchesMyInviteId(incoming().inviteId) &&
+            exists(/databases/$(database)/documents/teamInvites/$(incoming().inviteId)) &&
+            get(/databases/$(database)/documents/teamInvites/$(incoming().inviteId)).data.status == 'Pending' &&
+            get(/databases/$(database)/documents/teamInvites/$(incoming().inviteId)).data.roleType == incoming().roleType &&
+            get(/databases/$(database)/documents/teamInvites/$(incoming().inviteId)).data.permissions == incoming().permissions &&
+            get(/databases/$(database)/documents/teamInvites/$(incoming().inviteId)).data.invitedBy == incoming().invitedBy &&
+            get(/databases/$(database)/documents/teamInvites/$(incoming().inviteId)).data.get('customRoleLabel', '') == incoming().get('customRoleLabel', '') &&
+            getAfter(/databases/$(database)/documents/teamInvites/$(incoming().inviteId)).data.status == 'Accepted' &&
+            getAfter(/databases/$(database)/documents/teamInvites/$(incoming().inviteId)).data.acceptedUid == request.auth.uid
+          )
+        );
+      allow update: if isValidId(memberId) &&
+        isVerifiedUser() &&
+        isValidTeamMember(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().inviteId == existing().inviteId &&
+        incoming().invitedBy == existing().invitedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isPrimaryAdmin() ||
+          (
+            isOwner(memberId) &&
+            existing().isActive == true &&
+            incoming().lastActiveAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastActiveAt', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(memberId) && isPrimaryAdmin();
+    }
+
+    // Immutable Team & Store Security Audit Log
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isPrimaryAdmin();
+      allow list: if isPrimaryAdmin();
+      allow create: if isValidId(logId) &&
+        isVerifiedUser() &&
+        isValidAuditLog(incoming()) &&
+        incoming().id == logId &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time && (
+          isPrimaryAdmin() ||
+          hasActiveMemberDoc() ||
+          (
+            existsAfter(/databases/$(database)/documents/teamMembers/$(request.auth.uid)) &&
+            getAfter(/databases/$(database)/documents/teamMembers/$(request.auth.uid)).data.isActive == true
+          )
+        );
+      allow update, delete: if false;
+    }
+
     // Users Collection (PII Isolated)
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isPrimaryAdmin();
+      allow get: if isValidId(userId) && (isOwner(userId) || hasPerm('manageCustomers'));
+      allow list: if hasPerm('manageCustomers');
       allow create: if isValidId(userId) &&
         isVerifiedUser() &&
         isOwner(userId) &&
@@ -250,7 +486,8 @@ service cloud.firestore {
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
+          isPrimaryAdmin() ||
+          (hasPerm('manageCustomers') && incoming().role == existing().role) ||
           (
             isOwner(userId) &&
             incoming().role == existing().role &&
@@ -273,35 +510,63 @@ service cloud.firestore {
     match /categories/{categoryId} {
       allow get: if isValidId(categoryId);
       allow list: if resource.data.sortOrder >= 0;
-      allow create: if isValidId(categoryId) && isAdmin() && isValidCategory(incoming()) && incoming().id == categoryId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(categoryId) && isAdmin() && isValidCategory(incoming()) && incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
-      allow delete: if isValidId(categoryId) && isAdmin();
+      allow create: if isValidId(categoryId) && hasPerm('manageCategories') && isValidCategory(incoming()) && incoming().id == categoryId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(categoryId) && hasPerm('manageCategories') && isValidCategory(incoming()) && incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isValidId(categoryId) && hasPerm('manageCategories');
     }
 
     // Products Collection
     match /products/{productId} {
-      allow get: if isValidId(productId) && ((existing().isPublished == true && existing().isArchived == false) || isAdmin());
-      allow list: if isPrimaryAdmin() || (resource.data.isPublished == true && resource.data.isArchived == false);
-      allow create: if isValidId(productId) && isAdmin() && isValidProduct(incoming()) && incoming().id == productId && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow get: if isValidId(productId) && ((existing().isPublished == true && existing().isArchived == false) || hasAnyProductPerm());
+      allow list: if (resource.data.isPublished == true && resource.data.isArchived == false) || hasAnyProductPerm();
+      allow create: if isValidId(productId) &&
+        hasPerm('addProducts') &&
+        isValidProduct(incoming()) &&
+        incoming().sellingPrice > 0 &&
+        incoming().id == productId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (hasPerm('uploadPhotos') || incoming().get('imageUrl', '') == '' || !incoming().get('imageUrl', '').matches('^https://firebasestorage\\.googleapis\\.com/.*'));
       allow update: if isValidId(productId) && isValidProduct(incoming()) && incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (
-        isAdmin() ||
         (
-          isVerifiedUser() &&
-          isNotBlockedCustomer() &&
-          existing().isPublished == true &&
-          existing().isArchived == false &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']) &&
-          incoming().stock >= 0 &&
-          incoming().stock < existing().stock
+          hasPerm('editProducts') &&
+          (hasPerm('uploadPhotos') || incoming().get('imageUrl', '') == existing().get('imageUrl', '')) &&
+          (
+            incoming().stock == existing().stock ||
+            (incoming().stock > existing().stock && hasPerm('addStock')) ||
+            (incoming().stock < existing().stock && hasPerm('reduceStock'))
+          )
+        ) ||
+        (
+          hasPerm('deleteProducts') &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isArchived', 'isPublished', 'updatedAt'])
+        ) ||
+        (
+          hasPerm('manageCategories') &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['categoryName', 'updatedAt'])
+        ) ||
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'updatedAt']) && (
+            (incoming().stock >= existing().stock && (hasPerm('addStock') || hasPerm('manageOrders'))) ||
+            (incoming().stock < existing().stock && (hasPerm('reduceStock') || hasPerm('createOfflineSales'))) ||
+            (
+              isVerifiedUser() &&
+              isNotBlockedCustomer() &&
+              existing().isPublished == true &&
+              existing().isArchived == false &&
+              incoming().stock >= 0 &&
+              incoming().stock < existing().stock
+            )
+          )
         )
       );
-      allow delete: if isValidId(productId) && isAdmin();
+      allow delete: if isValidId(productId) && hasPerm('deleteProducts');
     }
 
     // Orders Collection
     match /orders/{orderId} {
-      allow get: if isValidId(orderId) && (isAdmin() || (isSignedIn() && existing().customerId == request.auth.uid));
-      allow list: if isPrimaryAdmin() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow get: if isValidId(orderId) && (hasPerm('manageOrders') || hasPerm('viewSalesReports') || hasPerm('viewProfitReports') || (isSignedIn() && existing().customerId == request.auth.uid));
+      allow list: if hasPerm('manageOrders') || hasPerm('viewSalesReports') || hasPerm('viewProfitReports') || (isSignedIn() && resource.data.customerId == request.auth.uid);
       allow create: if isValidId(orderId) &&
         isVerifiedUser() &&
         isNotBlockedCustomer() &&
@@ -331,7 +596,7 @@ service cloud.firestore {
         incoming().totalAmount == existing().totalAmount &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() ||
+          hasPerm('manageOrders') ||
           (
             existing().customerId == request.auth.uid &&
             existing().status == 'Pending' &&
@@ -351,15 +616,16 @@ service cloud.firestore {
 
     // Notifications Collection
     match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && (isAdmin() || (isSignedIn() && existing().recipientRole == 'customer' && existing().recipientId == request.auth.uid));
-      allow list: if isPrimaryAdmin() || (isSignedIn() && resource.data.recipientRole == 'customer' && resource.data.recipientId == request.auth.uid);
+      allow get: if isValidId(notificationId) && (hasPerm('manageNotifications') || (isSignedIn() && existing().recipientRole == 'customer' && existing().recipientId == request.auth.uid));
+      allow list: if hasPerm('manageNotifications') || (isSignedIn() && resource.data.recipientRole == 'customer' && resource.data.recipientId == request.auth.uid);
       allow create: if isValidId(notificationId) &&
         isVerifiedUser() &&
         isValidNotification(incoming()) &&
         incoming().id == notificationId &&
         incoming().isRead == false &&
         incoming().createdAt == request.time && (
-          isAdmin() ||
+          isPrimaryAdmin() ||
+          hasActiveMemberDoc() ||
           (
             incoming().recipientRole == 'admin' &&
             incoming().type in ['new_order', 'order_cancelled', 'low_stock', 'out_of_stock']
@@ -369,7 +635,7 @@ service cloud.firestore {
         isValidNotification(incoming()) &&
         incoming().id == existing().id &&
         incoming().createdAt == existing().createdAt && (
-          isAdmin() ||
+          hasPerm('manageNotifications') ||
           (
             isSignedIn() &&
             existing().recipientRole == 'customer' &&
@@ -377,19 +643,24 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly(['isRead'])
           )
         );
-      allow delete: if isValidId(notificationId) && isAdmin();
+      allow delete: if isValidId(notificationId) && hasPerm('manageNotifications');
     }
 
     // Inventory Transactions (Immutable Audit Log)
     match /inventoryTransactions/{transactionId} {
-      allow get: if isValidId(transactionId) && isAdmin();
-      allow list: if isPrimaryAdmin();
+      allow get: if isValidId(transactionId) && hasAnyProductPerm();
+      allow list: if hasAnyProductPerm();
       allow create: if isValidId(transactionId) &&
         isVerifiedUser() &&
         isValidInventoryTransaction(incoming()) &&
         incoming().id == transactionId &&
         incoming().createdAt == request.time && (
-          isAdmin() ||
+          isPrimaryAdmin() ||
+          (hasPerm('addStock') && incoming().actorId == request.auth.uid) ||
+          (hasPerm('reduceStock') && incoming().actorId == request.auth.uid) ||
+          (hasPerm('createOfflineSales') && incoming().reason == 'Offline Sale' && incoming().actorId == request.auth.uid && incoming().addedQuantity == 0) ||
+          (hasPerm('manageOrders') && incoming().reason == 'Order Restock' && incoming().actorId == request.auth.uid && incoming().reducedQuantity == 0) ||
+          (hasPerm('addProducts') && incoming().reason == 'New Purchase' && incoming().actorId == request.auth.uid && incoming().previousStock == 0) ||
           (
             isNotBlockedCustomer() &&
             incoming().reason == 'Online Order' &&
@@ -401,29 +672,29 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Offline POS Sales (Owner Only)
+    // Offline POS Sales (Permission Enforced)
     match /offlineSales/{saleId} {
-      allow get: if isValidId(saleId) && isAdmin();
-      allow list: if isPrimaryAdmin();
-      allow create: if isValidId(saleId) && isAdmin() && isValidOfflineSale(incoming()) && incoming().id == saleId && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time;
+      allow get: if isValidId(saleId) && (hasPerm('createOfflineSales') || hasPerm('viewSalesReports') || hasPerm('viewProfitReports'));
+      allow list: if hasPerm('createOfflineSales') || hasPerm('viewSalesReports') || hasPerm('viewProfitReports');
+      allow create: if isValidId(saleId) && hasPerm('createOfflineSales') && isValidOfflineSale(incoming()) && incoming().id == saleId && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time;
       allow update, delete: if false;
     }
 
-    // Expenses (Owner Only)
+    // Expenses (Permission Enforced)
     match /expenses/{expenseId} {
-      allow get: if isValidId(expenseId) && isAdmin();
-      allow list: if isPrimaryAdmin();
-      allow create: if isValidId(expenseId) && isAdmin() && isValidExpense(incoming()) && incoming().id == expenseId && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(expenseId) && isAdmin() && isValidExpense(incoming()) && incoming().id == existing().id && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
-      allow delete: if isValidId(expenseId) && isAdmin();
+      allow get: if isValidId(expenseId) && (hasPerm('manageExpenses') || hasPerm('viewProfitReports'));
+      allow list: if hasPerm('manageExpenses') || hasPerm('viewProfitReports');
+      allow create: if isValidId(expenseId) && hasPerm('manageExpenses') && isValidExpense(incoming()) && incoming().id == expenseId && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(expenseId) && hasPerm('manageExpenses') && isValidExpense(incoming()) && incoming().id == existing().id && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isValidId(expenseId) && hasPerm('manageExpenses');
     }
 
     // Shop Settings
     match /shopSettings/{settingId} {
       allow get: if isValidId(settingId);
       allow list: if resource.data.shopName is string;
-      allow create: if isValidId(settingId) && isAdmin() && isValidShopSettings(incoming()) && incoming().id == settingId && incoming().updatedAt == request.time;
-      allow update: if isValidId(settingId) && isAdmin() && isValidShopSettings(incoming()) && incoming().id == existing().id && incoming().updatedAt == request.time;
+      allow create: if isValidId(settingId) && hasPerm('manageShopSettings') && isValidShopSettings(incoming()) && incoming().id == settingId && incoming().updatedAt == request.time;
+      allow update: if isValidId(settingId) && hasPerm('manageShopSettings') && isValidShopSettings(incoming()) && incoming().id == existing().id && incoming().updatedAt == request.time;
       allow delete: if false;
     }
   }

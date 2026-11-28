@@ -3,6 +3,9 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { CurrencyCode, OfflineSale, Order, ShopSettings } from '../types';
 
+export const APP_NAME = 'AAHAN SHOP APP';
+export const APP_SHORT_NAME = 'AAHAN SHOP';
+
 export const STORE_HERO_IMAGE = '/src/assets/images/store_hero_banner_1795785554713.jpg';
 
 export const STUDIO_PRODUCT_IMAGES = [
@@ -29,9 +32,9 @@ export function setActiveCurrencyCode(code?: CurrencyCode): void {
 
 export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   id: 'store',
-  shopName: 'KHAN VARIETY STORE',
-  address: 'PAHARPUR MALLICK PARA',
-  contact: '9907382235',
+  shopName: 'AAHAN SHOP & SAVE GROCERY',
+  address: 'PAHARPUR VIP THEK',
+  contact: '6294473356',
   logoUrl: '/icon.svg',
   profilePhotoUrl: STORE_HERO_IMAGE,
   bannerImages: [STORE_HERO_IMAGE],
@@ -41,7 +44,7 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   openingHours: '7:00 AM – 10:00 PM (Daily)',
   isOpen: true,
   pickupInstructions:
-    'SHOP PICKUP ONLY. Please collect your order directly from KHAN VARIETY STORE. Payment must be made in cash when collecting your order.',
+    'SHOP PICKUP ONLY. Please collect your order directly from AAHAN SHOP & SAVE GROCERY. Payment must be made in cash when collecting your order.',
   defaultLowStockThreshold: 5,
   enableLowStockAlerts: true,
   enableOutOfStockAlerts: true,
@@ -73,16 +76,31 @@ export function formatCurrency(amount: number, currencyOverride?: CurrencyCode):
   }).format(safe);
 }
 
-export function toDate(value: Timestamp | Date | string | number | null | undefined): Date {
+export type DateInput =
+  | Timestamp
+  | { toDate: () => Date }
+  | { toMillis: () => number }
+  | Date
+  | string
+  | number
+  | null
+  | undefined;
+
+export function toDate(value: DateInput): Date {
   if (!value) return new Date();
   if (value instanceof Date) return value;
-  if (typeof value === 'object' && 'toDate' in value && typeof value.toDate === 'function') {
-    return value.toDate();
+  if (typeof value === 'object') {
+    if ('toDate' in value && typeof value.toDate === 'function') {
+      return value.toDate();
+    }
+    if ('toMillis' in value && typeof value.toMillis === 'function') {
+      return new Date(value.toMillis());
+    }
   }
   return new Date(value as string | number);
 }
 
-export function formatDateTime(value: Timestamp | Date | string | number | null | undefined): string {
+export function formatDateTime(value: DateInput): string {
   if (!value) return 'Just now';
   const d = toDate(value);
   return d.toLocaleString('en-IN', {
@@ -94,7 +112,7 @@ export function formatDateTime(value: Timestamp | Date | string | number | null 
   });
 }
 
-export function formatDateOnly(value: Timestamp | Date | string | number | null | undefined): string {
+export function formatDateOnly(value: DateInput): string {
   if (!value) return '—';
   const d = toDate(value);
   return d.toLocaleDateString('en-IN', {
@@ -194,7 +212,8 @@ export function downloadOfflineReceiptPDF(sale: OfflineSale, shop: ShopSettings)
   doc.setFont('helvetica', 'normal');
 
   for (const item of sale.items) {
-    const label = `${item.productName} (${item.unit})`.slice(0, 24);
+    const unitText = item.unitLabel || item.unit;
+    const label = `${item.productName} (${unitText})`.slice(0, 24);
     doc.text(label, 5, y);
     doc.text(`${item.quantity}`, 45, y, { align: 'right' });
     doc.text(`Rs.${item.lineTotal.toFixed(2)}`, 75, y, { align: 'right' });
@@ -239,7 +258,7 @@ export function downloadOrderSlipPDF(order: Order, shop: ShopSettings): void {
     head: [['Product', 'Unit', 'Qty', 'Unit Price', 'Line Total']],
     body: order.items.map((i) => [
       i.productName,
-      i.unit,
+      i.unitLabel || i.unit,
       String(i.quantity),
       `Rs. ${i.sellingPrice.toFixed(2)}`,
       `Rs. ${i.lineTotal.toFixed(2)}`,

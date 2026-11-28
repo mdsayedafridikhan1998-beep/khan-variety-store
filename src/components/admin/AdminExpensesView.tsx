@@ -2,19 +2,23 @@ import React, { useMemo, useState } from 'react';
 import { Edit3, History, Plus, Trash2, X } from 'lucide-react';
 import {
   EXPENSE_CATEGORIES,
+  type ActorAccessContext,
   type Expense,
   type ExpenseCategory,
   type OfflineSale,
   type Order,
 } from '../../types';
 import { formatCurrency, isSameDay, toDate, toISODateString } from '../../lib/format';
+import { hasPerm } from '../../lib/permissions';
 import { saveExpense, softDeleteExpense } from '../../lib/storeOperations';
+import type { ActorAuditInfo } from '../../lib/teamOperations';
 
 interface AdminExpensesViewProps {
   expenses: Expense[];
   orders: Order[];
   offlineSales: OfflineSale[];
   actorId: string;
+  access: ActorAccessContext;
 }
 
 export const AdminExpensesView: React.FC<AdminExpensesViewProps> = ({
@@ -22,7 +26,15 @@ export const AdminExpensesView: React.FC<AdminExpensesViewProps> = ({
   orders,
   offlineSales,
   actorId,
+  access,
 }) => {
+  const actor: ActorAuditInfo = {
+    uid: access.uid,
+    name: access.name,
+    roleLabel: access.roleLabel,
+  };
+  const canManageExpenses = hasPerm(access, 'manageExpenses');
+  const canViewProfit = hasPerm(access, 'viewProfitReports');
   const [showDeleted, setShowDeleted] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Expense | null>(null);
@@ -138,6 +150,7 @@ export const AdminExpensesView: React.FC<AdminExpensesViewProps> = ({
         expenseDate,
         note,
         actorId,
+        actor,
       });
       setModalOpen(false);
     } catch (err: unknown) {
@@ -165,25 +178,29 @@ export const AdminExpensesView: React.FC<AdminExpensesViewProps> = ({
           >
             {showDeleted ? 'Hide Deleted' : 'Show Deleted History'}
           </button>
-          <button
-            type="button"
-            onClick={openNew}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0F5132] text-white text-xs font-semibold hover:bg-[#0c4228]"
-          >
-            <Plus className="w-4 h-4" />
-            Record Expense
-          </button>
+          {canManageExpenses && (
+            <button
+              type="button"
+              onClick={openNew}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#0F5132] text-white text-xs font-semibold hover:bg-[#0c4228]"
+            >
+              <Plus className="w-4 h-4" />
+              Record Expense
+            </button>
+          )}
         </div>
       </div>
 
       {/* Profit & Expense Summary */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className={`grid grid-cols-2 ${canViewProfit ? 'lg:grid-cols-4' : 'lg:grid-cols-2'} gap-4`}>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <p className="text-xs text-slate-500">Today&apos;s Expenses</p>
           <p className="mt-1.5 text-xl font-bold text-slate-900 font-mono tabular-nums">
             {formatCurrency(metrics.dailyExpenses)}
           </p>
-          <p className="text-[11px] text-slate-500 mt-1">Today&apos;s sales: {formatCurrency(metrics.todayRev)}</p>
+          {canViewProfit && (
+            <p className="text-[11px] text-slate-500 mt-1">Today&apos;s sales: {formatCurrency(metrics.todayRev)}</p>
+          )}
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <p className="text-xs text-slate-500">This Month&apos;s Expenses</p>
@@ -191,28 +208,32 @@ export const AdminExpensesView: React.FC<AdminExpensesViewProps> = ({
             {formatCurrency(metrics.monthlyExpenses)}
           </p>
         </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Cost of Goods Sold (COGS)</p>
-          <p className="mt-1.5 text-xl font-bold text-slate-900 font-mono tabular-nums">
-            {formatCurrency(metrics.totalCogs)}
-          </p>
-          <p className="text-[11px] text-slate-500 mt-1">
-            Operating exp: {formatCurrency(metrics.nonPurchaseExpenses)}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Estimated Net Profit</p>
-          <p
-            className={`mt-1.5 text-xl font-bold font-mono tabular-nums ${
-              metrics.estimatedNetProfit >= 0 ? 'text-[#0F5132]' : 'text-red-700'
-            }`}
-          >
-            {formatCurrency(metrics.estimatedNetProfit)}
-          </p>
-          <p className="text-[11px] text-slate-500 mt-1">
-            Revenue {formatCurrency(metrics.totalRevenue)} − COGS − OpEx
-          </p>
-        </div>
+        {canViewProfit && (
+          <>
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <p className="text-xs text-slate-500">Cost of Goods Sold (COGS)</p>
+              <p className="mt-1.5 text-xl font-bold text-slate-900 font-mono tabular-nums">
+                {formatCurrency(metrics.totalCogs)}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Operating exp: {formatCurrency(metrics.nonPurchaseExpenses)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <p className="text-xs text-slate-500">Estimated Net Profit</p>
+              <p
+                className={`mt-1.5 text-xl font-bold font-mono tabular-nums ${
+                  metrics.estimatedNetProfit >= 0 ? 'text-[#0F5132]' : 'text-red-700'
+                }`}
+              >
+                {formatCurrency(metrics.estimatedNetProfit)}
+              </p>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Revenue {formatCurrency(metrics.totalRevenue)} − COGS − OpEx
+              </p>
+            </div>
+          </>
+        )}
       </div>
 
       {/* Expense Table */}
@@ -258,7 +279,7 @@ export const AdminExpensesView: React.FC<AdminExpensesViewProps> = ({
                         >
                           <History className="w-4 h-4" />
                         </button>
-                        {!e.isDeleted && (
+                        {!e.isDeleted && canManageExpenses && (
                           <>
                             <button
                               type="button"
@@ -270,7 +291,7 @@ export const AdminExpensesView: React.FC<AdminExpensesViewProps> = ({
                             </button>
                             <button
                               type="button"
-                              onClick={() => softDeleteExpense(e)}
+                              onClick={() => softDeleteExpense(e, actor)}
                               className="p-1.5 text-slate-500 hover:text-red-700 rounded-lg"
                               title="Delete expense"
                             >

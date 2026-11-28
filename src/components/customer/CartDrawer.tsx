@@ -2,6 +2,13 @@ import React, { useState } from 'react';
 import { AlertCircle, CheckCircle2, Minus, Plus, ShoppingBag, Store, Trash2, X } from 'lucide-react';
 import type { CartItem, ShopSettings, UserProfile } from '../../types';
 import { formatCurrency } from '../../lib/format';
+import {
+  computeCartSubtotal,
+  formatReadableFirebaseError,
+  getCartItemKey,
+  getMaxPurchasablePacks,
+  resolveProductUnitSelection,
+} from '../../lib/productUnits';
 import { placeCustomerOrder } from '../../lib/storeOperations';
 import { StoreImage } from '../StoreImage';
 
@@ -11,8 +18,8 @@ interface CartDrawerProps {
   cart: CartItem[];
   shop: ShopSettings;
   userProfile: UserProfile | null;
-  onUpdateQty: (productId: string, qty: number) => void;
-  onRemoveItem: (productId: string) => void;
+  onUpdateQty: (productId: string, qty: number, unitOptionId?: string) => void;
+  onRemoveItem: (productId: string, unitOptionId?: string) => void;
   onClearCart: () => void;
   onRequireAuth: () => void;
   onOrderSuccess: (orderNumber: string) => void;
@@ -37,7 +44,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
   if (!isOpen) return null;
 
-  const subtotal = cart.reduce((sum, item) => sum + item.product.sellingPrice * item.quantity, 0);
+  const subtotal = computeCartSubtotal(cart);
   const minOrderAmount = shop.orderSettings?.minOrderAmount || 0;
   const belowMinOrder = minOrderAmount > 0 && subtotal < minOrderAmount;
 
@@ -73,7 +80,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       setNote('');
       onClearCart();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to place order. Please try again.');
+      setError(formatReadableFirebaseError(err));
     } finally {
       setSubmitting(false);
     }
@@ -149,64 +156,69 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                 </div>
               )}
 
-              {cart.map(({ product, quantity }) => (
-                <div
-                  key={product.id}
-                  className="flex gap-3.5 pb-4 border-b border-stone-100 last:border-b-0"
-                >
-                  <div className="w-16 h-16 rounded-xl overflow-hidden bg-stone-100 shrink-0">
-                    <StoreImage
-                      src={product.imageUrl}
-                      alt={product.name}
-                      fallbackLabel={product.name}
-                      className="w-full h-full object-cover"
-                    />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-start justify-between gap-2">
-                      <h4 className="text-sm font-semibold text-stone-900 truncate">{product.name}</h4>
-                      <button
-                        type="button"
-                        onClick={() => onRemoveItem(product.id)}
-                        className="p-1 text-stone-400 hover:text-red-700"
-                        aria-label={`Remove ${product.name}`}
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+              {cart.map(({ product, selectedUnit, quantity }) => {
+                const unitOpt = resolveProductUnitSelection(product, selectedUnit?.id);
+                const maxPacks = getMaxPurchasablePacks(product.stock, unitOpt);
+                const key = getCartItemKey(product.id, unitOpt);
+                return (
+                  <div
+                    key={key}
+                    className="flex gap-3.5 pb-4 border-b border-stone-100 last:border-b-0"
+                  >
+                    <div className="w-16 h-16 rounded-xl overflow-hidden bg-stone-100 shrink-0">
+                      <StoreImage
+                        src={product.imageUrl}
+                        alt={product.name}
+                        fallbackLabel={product.name}
+                        className="w-full h-full object-cover"
+                      />
                     </div>
-                    <p className="text-xs text-stone-500 font-mono tabular-nums mt-0.5">
-                      {formatCurrency(product.sellingPrice)} / {product.unit}
-                    </p>
-                    <div className="mt-2.5 flex items-center justify-between">
-                      <div className="inline-flex items-center border border-stone-200 rounded-lg">
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-start justify-between gap-2">
+                        <h4 className="text-sm font-semibold text-stone-900 truncate">{product.name}</h4>
                         <button
                           type="button"
-                          onClick={() => onUpdateQty(product.id, quantity - 1)}
-                          className="w-8 h-8 flex items-center justify-center text-stone-700 hover:bg-stone-50"
-                          aria-label="Decrease quantity"
+                          onClick={() => onRemoveItem(product.id, unitOpt.id)}
+                          className="p-1 text-stone-400 hover:text-red-700"
+                          aria-label={`Remove ${product.name}`}
                         >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <span className="w-8 text-center text-xs font-mono font-semibold tabular-nums">
-                          {quantity}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={quantity >= product.stock}
-                          onClick={() => onUpdateQty(product.id, quantity + 1)}
-                          className="w-8 h-8 flex items-center justify-center text-stone-700 hover:bg-stone-50 disabled:opacity-40"
-                          aria-label="Increase quantity"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
+                          <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
-                      <span className="text-sm font-semibold text-stone-900 font-mono tabular-nums">
-                        {formatCurrency(product.sellingPrice * quantity)}
-                      </span>
+                      <p className="text-xs text-stone-500 font-mono tabular-nums mt-0.5">
+                        {formatCurrency(unitOpt.sellingPrice)} · {unitOpt.label}
+                      </p>
+                      <div className="mt-2.5 flex items-center justify-between">
+                        <div className="inline-flex items-center border border-stone-200 rounded-lg">
+                          <button
+                            type="button"
+                            onClick={() => onUpdateQty(product.id, quantity - 1, unitOpt.id)}
+                            className="w-8 h-8 flex items-center justify-center text-stone-700 hover:bg-stone-50"
+                            aria-label="Decrease quantity"
+                          >
+                            <Minus className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="w-8 text-center text-xs font-mono font-semibold tabular-nums">
+                            {quantity}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={quantity >= maxPacks}
+                            onClick={() => onUpdateQty(product.id, quantity + 1, unitOpt.id)}
+                            className="w-8 h-8 flex items-center justify-center text-stone-700 hover:bg-stone-50 disabled:opacity-40"
+                            aria-label="Increase quantity"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <span className="text-sm font-semibold text-stone-900 font-mono tabular-nums">
+                          {formatCurrency(unitOpt.sellingPrice * quantity)}
+                        </span>
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
 
               <div className="pt-2">
                 <label className="block text-xs font-medium text-stone-700 mb-1.5">

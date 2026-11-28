@@ -2,16 +2,22 @@ import React, { useMemo, useState } from 'react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { Ban, CheckCircle2, Search, UserCheck, X } from 'lucide-react';
 import { db } from '../../firebase';
-import type { Order, UserProfile } from '../../types';
+import type { ActorAccessContext, Order, UserProfile } from '../../types';
 import { OperationType, handleFirestoreError } from '../../lib/firestoreError';
 import { formatCurrency, formatDateTime } from '../../lib/format';
+import { recordAuditLog, touchMemberLastActive } from '../../lib/teamOperations';
 
 interface AdminCustomersViewProps {
   customers: UserProfile[];
   orders: Order[];
+  access: ActorAccessContext;
 }
 
-export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({ customers, orders }) => {
+export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({
+  customers,
+  orders,
+  access,
+}) => {
   const [search, setSearch] = useState('');
   const [selectedCustomer, setSelectedCustomer] = useState<UserProfile | null>(null);
   const [togglingUid, setTogglingUid] = useState<string | null>(null);
@@ -40,12 +46,21 @@ export const AdminCustomersView: React.FC<AdminCustomersViewProps> = ({ customer
   const handleToggleBlock = async (cust: UserProfile) => {
     setTogglingUid(cust.uid);
     try {
+      const nextBlocked = !cust.isBlocked;
       await updateDoc(doc(db, 'users', cust.uid), {
-        isBlocked: !cust.isBlocked,
+        isBlocked: nextBlocked,
         updatedAt: serverTimestamp(),
       });
+      void recordAuditLog({
+        actor: { uid: access.uid, name: access.name, roleLabel: access.roleLabel },
+        action: 'CUSTOMER_BLOCK_TOGGLED',
+        summary: `${nextBlocked ? 'Blocked' : 'Unblocked'} customer ${cust.fullName} (${cust.mobile})`,
+        targetId: cust.uid,
+        targetName: cust.fullName,
+      });
+      void touchMemberLastActive(access.uid);
       if (selectedCustomer?.uid === cust.uid) {
-        setSelectedCustomer({ ...cust, isBlocked: !cust.isBlocked });
+        setSelectedCustomer({ ...cust, isBlocked: nextBlocked });
       }
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `users/${cust.uid}`);

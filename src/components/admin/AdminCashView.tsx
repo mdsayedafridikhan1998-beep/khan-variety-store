@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { Banknote, CheckCircle2, Clock } from 'lucide-react';
-import type { OfflineSale, Order } from '../../types';
+import type { ActorAccessContext, OfflineSale, Order } from '../../types';
 import {
   formatCurrency,
   formatDateTime,
@@ -8,19 +8,29 @@ import {
   isWithinLastDays,
   toDate,
 } from '../../lib/format';
+import { hasPerm } from '../../lib/permissions';
 import { updateOrderByOwner } from '../../lib/storeOperations';
+import type { ActorAuditInfo } from '../../lib/teamOperations';
 
 interface AdminCashViewProps {
   orders: Order[];
   offlineSales: OfflineSale[];
   actorId: string;
+  access: ActorAccessContext;
 }
 
 export const AdminCashView: React.FC<AdminCashViewProps> = ({
   orders,
   offlineSales,
   actorId,
+  access,
 }) => {
+  const actor: ActorAuditInfo = {
+    uid: access.uid,
+    name: access.name,
+    roleLabel: access.roleLabel,
+  };
+  const canManageOrders = hasPerm(access, 'manageOrders');
   const [historyFilter, setHistoryFilter] = useState<'all' | 'online' | 'offline'>('all');
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
 
@@ -121,6 +131,7 @@ export const AdminCashView: React.FC<AdminCashViewProps> = ({
       await updateOrderByOwner({
         order,
         actorId,
+        actor,
         markPaid: true,
         newStatus: order.status === 'Ready for Pickup' ? 'Completed' : undefined,
       });
@@ -202,15 +213,17 @@ export const AdminCashView: React.FC<AdminCashViewProps> = ({
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="font-mono font-bold text-sm tabular-nums">{formatCurrency(o.totalAmount)}</span>
-                  <button
-                    type="button"
-                    disabled={confirmingId === o.id}
-                    onClick={() => handleConfirmCash(o)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F5132] text-white text-xs font-semibold hover:bg-[#0c4228] disabled:opacity-50"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    {confirmingId === o.id ? 'Saving...' : 'Confirm Cash'}
-                  </button>
+                  {canManageOrders && (
+                    <button
+                      type="button"
+                      disabled={confirmingId === o.id}
+                      onClick={() => handleConfirmCash(o)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F5132] text-white text-xs font-semibold hover:bg-[#0c4228] disabled:opacity-50"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {confirmingId === o.id ? 'Saving...' : 'Confirm Cash'}
+                    </button>
+                  )}
                 </div>
               </div>
             ))}

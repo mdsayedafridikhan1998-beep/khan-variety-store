@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { firebaseDiagnostics } from '../../firebase';
 import type {
+  ActorAccessContext,
   Category,
   CurrencyCode,
   CustomerNotificationPreferences,
@@ -28,6 +29,7 @@ import type {
   ShopSettings,
 } from '../../types';
 import { CURRENCY_OPTIONS, STORE_HERO_IMAGE, formatCurrency } from '../../lib/format';
+import { hasPerm } from '../../lib/permissions';
 import {
   deleteCategoryDoc,
   deleteStorageImageByUrl,
@@ -38,12 +40,14 @@ import {
   updateProductCatalogMeta,
   uploadImageToStorage,
 } from '../../lib/storeOperations';
+import type { ActorAuditInfo } from '../../lib/teamOperations';
 import { StoreImage } from '../StoreImage';
 
 interface AdminSettingsViewProps {
   shop: ShopSettings;
   categories: Category[];
   products: Product[];
+  access: ActorAccessContext;
 }
 
 type CustomTab = 'identity' | 'homepage' | 'catalog' | 'orders_alerts';
@@ -52,8 +56,27 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   shop,
   categories,
   products,
+  access,
 }) => {
-  const [activeTab, setActiveTab] = useState<CustomTab>('identity');
+  const actor: ActorAuditInfo = {
+    uid: access.uid,
+    name: access.name,
+    roleLabel: access.roleLabel,
+  };
+  const canSettings = hasPerm(access, 'manageShopSettings');
+  const canCategories = hasPerm(access, 'manageCategories');
+  const canUpload = hasPerm(access, 'uploadPhotos');
+  const canEditProducts = hasPerm(access, 'editProducts');
+
+  const [activeTab, setActiveTab] = useState<CustomTab>(
+    canSettings ? 'identity' : 'catalog'
+  );
+
+  useEffect(() => {
+    if (!canSettings && activeTab !== 'catalog') {
+      setActiveTab('catalog');
+    }
+  }, [canSettings, activeTab]);
 
   // Store Identity & Hours
   const [shopName, setShopName] = useState(shop.shopName);
@@ -215,29 +238,32 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 
     setSaving(true);
     try {
-      await saveShopSettings({
-        shopName: shopName.trim().slice(0, 100),
-        address: address.trim().slice(0, 200),
-        contact: contact.trim().slice(0, 30),
-        logoUrl: logoUrl.trim() || '/icon.svg',
-        profilePhotoUrl: profilePhotoUrl.trim() || STORE_HERO_IMAGE,
-        bannerImages: bannerImages.slice(0, 5),
-        welcomeMessage: welcomeMessage.trim().slice(0, 300),
-        promotionalText: promotionalText.trim().slice(0, 300),
-        openingHours: openingHours.trim().slice(0, 120),
-        isOpen,
-        pickupInstructions: pickupInstructions.trim().slice(0, 500),
-        defaultLowStockThreshold: Math.max(0, Number(defaultLowStockThreshold) || 0),
-        enableLowStockAlerts,
-        enableOutOfStockAlerts,
-        currencyCode: currencyMeta.code,
-        currencySymbol: currencyMeta.symbol,
-        customerNotifications,
-        orderSettings: {
-          ...orderSettings,
-          minOrderAmount: Number(minOrder.toFixed(2)),
+      await saveShopSettings(
+        {
+          shopName: shopName.trim().slice(0, 100),
+          address: address.trim().slice(0, 200),
+          contact: contact.trim().slice(0, 30),
+          logoUrl: logoUrl.trim() || '/icon.svg',
+          profilePhotoUrl: profilePhotoUrl.trim() || STORE_HERO_IMAGE,
+          bannerImages: bannerImages.slice(0, 5),
+          welcomeMessage: welcomeMessage.trim().slice(0, 300),
+          promotionalText: promotionalText.trim().slice(0, 300),
+          openingHours: openingHours.trim().slice(0, 120),
+          isOpen,
+          pickupInstructions: pickupInstructions.trim().slice(0, 500),
+          defaultLowStockThreshold: Math.max(0, Number(defaultLowStockThreshold) || 0),
+          enableLowStockAlerts,
+          enableOutOfStockAlerts,
+          currencyCode: currencyMeta.code,
+          currencySymbol: currencyMeta.symbol,
+          customerNotifications,
+          orderSettings: {
+            ...orderSettings,
+            minOrderAmount: Number(minOrder.toFixed(2)),
+          },
         },
-      });
+        actor
+      );
       showSaved('Shop customization saved to Firebase and synced live to the customer store.');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to save customization.');
@@ -252,7 +278,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     setError(null);
     setCatBusy(true);
     try {
-      await saveCategory(newCatName, newCatDesc, categories.length + 1);
+      await saveCategory(newCatName, newCatDesc, categories.length + 1, undefined, actor);
       setNewCatName('');
       setNewCatDesc('');
       showSaved('Category created.');
@@ -269,7 +295,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     setError(null);
     setCatBusy(true);
     try {
-      await updateCategoryAndSyncProducts(editingCat, editCatName, editCatDesc, products);
+      await updateCategoryAndSyncProducts(editingCat, editCatName, editCatDesc, products, actor);
       setEditingCat(null);
       showSaved('Category updated across store and products.');
     } catch (err: unknown) {
@@ -287,7 +313,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     copy.splice(target, 0, item);
     setCatBusy(true);
     try {
-      await reorderCategoriesBatch(copy);
+      await reorderCategoriesBatch(copy, actor);
       showSaved('Category display order updated.');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to reorder categories.');
@@ -306,7 +332,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     }
     setCatBusy(true);
     try {
-      await deleteCategoryDoc(cat.id);
+      await deleteCategoryDoc(cat.id, actor, cat.name);
       showSaved(`Deleted category "${cat.name}".`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to delete category.');
@@ -324,11 +350,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 
   const handleCatalogMeta = async (
     productId: string,
-    updates: { isPublished?: boolean; isFeatured?: boolean; displayOrder?: number }
+    updates: { isPublished?: boolean; isFeatured?: boolean; displayOrder?: number },
+    productName?: string
   ) => {
     setCatalogBusyId(productId);
     try {
-      await updateProductCatalogMeta(productId, updates);
+      await updateProductCatalogMeta(productId, updates, actor, productName);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to update product display.');
     } finally {
@@ -346,14 +373,16 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={saving || uploadingField !== null}
-          onClick={() => handleSaveSettings()}
-          className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#0F5132] px-5 py-2.5 text-xs sm:text-sm font-bold text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px] whitespace-nowrap"
-        >
-          {saving ? 'Saving...' : 'Save Customization'}
-        </button>
+        {canSettings && (
+          <button
+            type="button"
+            disabled={saving || uploadingField !== null}
+            onClick={() => handleSaveSettings()}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#0F5132] px-5 py-2.5 text-xs sm:text-sm font-bold text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px] whitespace-nowrap"
+          >
+            {saving ? 'Saving...' : 'Save Customization'}
+          </button>
+        )}
       </div>
 
       {error && (
@@ -372,11 +401,19 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
         {(
           [
-            { id: 'identity', label: 'Store Identity & Hours', icon: Store },
-            { id: 'homepage', label: 'Homepage & Banners', icon: ImagePlus },
-            { id: 'catalog', label: 'Categories & Catalog Display', icon: LayoutGrid },
-            { id: 'orders_alerts', label: 'Orders, Alerts & System', icon: Settings },
-          ] as Array<{ id: CustomTab; label: string; icon: React.ComponentType<{ className?: string }> }>
+            ...(canSettings
+              ? [
+                  { id: 'identity' as CustomTab, label: 'Store Identity & Hours', icon: Store },
+                  { id: 'homepage' as CustomTab, label: 'Homepage & Banners', icon: ImagePlus },
+                ]
+              : []),
+            ...(canCategories || canEditProducts
+              ? [{ id: 'catalog' as CustomTab, label: 'Categories & Catalog Display', icon: LayoutGrid }]
+              : []),
+            ...(canSettings
+              ? [{ id: 'orders_alerts' as CustomTab, label: 'Orders, Alerts & System', icon: Settings }]
+              : []),
+          ]
         ).map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
@@ -412,29 +449,33 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 </div>
                 <div className="space-y-2 min-w-0">
                   <p className="text-xs font-bold text-slate-900">Shop Logo</p>
-                  <div className="flex flex-wrap gap-2">
-                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer">
-                      <Upload className="w-3.5 h-3.5 text-[#0F5132]" />
-                      {uploadingField === 'logo' ? 'Uploading...' : 'Upload Logo'}
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={(e) => handleUploadShopAsset(e, 'logo')}
-                        className="hidden"
-                      />
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer">
-                      <Camera className="w-3.5 h-3.5 text-[#0F5132]" />
-                      Camera
-                      <input
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={(e) => handleUploadShopAsset(e, 'logo')}
-                        className="hidden"
-                      />
-                    </label>
-                  </div>
+                  {canUpload ? (
+                    <div className="flex flex-wrap gap-2">
+                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer">
+                        <Upload className="w-3.5 h-3.5 text-[#0F5132]" />
+                        {uploadingField === 'logo' ? 'Uploading...' : 'Upload Logo'}
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleUploadShopAsset(e, 'logo')}
+                          className="hidden"
+                        />
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer">
+                        <Camera className="w-3.5 h-3.5 text-[#0F5132]" />
+                        Camera
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          onChange={(e) => handleUploadShopAsset(e, 'logo')}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-amber-800">Requires Upload Photos permission</p>
+                  )}
                 </div>
               </div>
 
@@ -449,29 +490,33 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 </div>
                 <div className="space-y-2 min-w-0">
                   <p className="text-xs font-bold text-slate-900">Shop Profile Photo</p>
-                  <div className="flex flex-wrap gap-2">
-                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer">
-                      <Upload className="w-3.5 h-3.5 text-[#0F5132]" />
-                      {uploadingField === 'profile' ? 'Uploading...' : 'Upload Photo'}
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={(e) => handleUploadShopAsset(e, 'profile')}
-                        className="hidden"
-                      />
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer">
-                      <Camera className="w-3.5 h-3.5 text-[#0F5132]" />
-                      Camera
-                      <input
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={(e) => handleUploadShopAsset(e, 'profile')}
-                        className="hidden"
-                      />
-                    </label>
-                  </div>
+                  {canUpload ? (
+                    <div className="flex flex-wrap gap-2">
+                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer">
+                        <Upload className="w-3.5 h-3.5 text-[#0F5132]" />
+                        {uploadingField === 'profile' ? 'Uploading...' : 'Upload Photo'}
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => handleUploadShopAsset(e, 'profile')}
+                          className="hidden"
+                        />
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 cursor-pointer">
+                        <Camera className="w-3.5 h-3.5 text-[#0F5132]" />
+                        Camera
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          onChange={(e) => handleUploadShopAsset(e, 'profile')}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-amber-800">Requires Upload Photos permission</p>
+                  )}
                 </div>
               </div>
             </div>
@@ -595,7 +640,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
               <label className="text-xs font-semibold text-slate-800">
                 Homepage Banner Images ({bannerImages.length}/5)
               </label>
-              {bannerImages.length < 5 && (
+              {bannerImages.length < 5 && canUpload && (
                 <div className="flex gap-2">
                   <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 cursor-pointer">
                     <Upload className="w-3.5 h-3.5 text-[#0F5132]" />
@@ -715,7 +760,8 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       {activeTab === 'catalog' && (
         <div className="space-y-6">
           {/* Categories Management */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5">
+          {canCategories && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5">
             <div>
               <h2 className="text-base font-bold text-slate-900">
                 Product Categories (Create, Edit, Reorder &amp; Delete)
@@ -862,10 +908,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 })
               )}
             </div>
-          </div>
+            </div>
+          )}
 
           {/* Product Visibility, Featured Products & Display Order */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-4">
+          {canEditProducts && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-slate-900">
@@ -917,7 +965,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                             onBlur={(e) => {
                               const nextVal = Math.max(0, Number(e.target.value) || 0);
                               if (nextVal !== (p.displayOrder ?? 0)) {
-                                void handleCatalogMeta(p.id, { displayOrder: nextVal });
+                                void handleCatalogMeta(p.id, { displayOrder: nextVal }, p.name);
                               }
                             }}
                             className="w-16 rounded-md border border-slate-300 px-2 py-1 text-xs font-mono tabular-nums"
@@ -927,7 +975,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => handleCatalogMeta(p.id, { isFeatured: !p.isFeatured })}
+                          onClick={() => handleCatalogMeta(p.id, { isFeatured: !p.isFeatured }, p.name)}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-medium ${
                             p.isFeatured
                               ? 'border-amber-300 bg-amber-50 text-amber-900'
@@ -941,7 +989,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => handleCatalogMeta(p.id, { isPublished: !p.isPublished })}
+                          onClick={() => handleCatalogMeta(p.id, { isPublished: !p.isPublished }, p.name)}
                           className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${
                             p.isPublished
                               ? 'border-emerald-200 bg-emerald-50 text-[#0F5132]'
@@ -966,7 +1014,8 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 })
               )}
             </div>
-          </div>
+            </div>
+          )}
         </div>
       )}
 

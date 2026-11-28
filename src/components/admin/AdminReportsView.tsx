@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Download, FileSpreadsheet } from 'lucide-react';
-import type { Expense, OfflineSale, Order, Product, ShopSettings } from '../../types';
+import type { ActorAccessContext, Expense, OfflineSale, Order, Product, ShopSettings } from '../../types';
 import {
   downloadBusinessReportPDF,
   downloadCSV,
@@ -8,6 +8,7 @@ import {
   toDate,
   toISODateString,
 } from '../../lib/format';
+import { hasAnyPerm, hasPerm } from '../../lib/permissions';
 
 interface AdminReportsViewProps {
   orders: Order[];
@@ -15,6 +16,7 @@ interface AdminReportsViewProps {
   expenses: Expense[];
   products: Product[];
   shop: ShopSettings;
+  access: ActorAccessContext;
 }
 
 type ReportKind = 'sales_summary' | 'online_sales' | 'offline_sales' | 'expenses' | 'stock' | 'best_selling';
@@ -25,14 +27,44 @@ export const AdminReportsView: React.FC<AdminReportsViewProps> = ({
   expenses,
   products,
   shop,
+  access,
 }) => {
+  const canViewSales = hasPerm(access, 'viewSalesReports');
+  const canViewProfit = hasPerm(access, 'viewProfitReports');
+  const canViewExpenses = hasAnyPerm(access, ['manageExpenses', 'viewProfitReports']);
+
+  const availableReportKinds = useMemo<Array<[ReportKind, string]>>(() => {
+    const list: Array<[ReportKind, string]> = [];
+    if (canViewSales) {
+      list.push(['sales_summary', 'Daily Summary']);
+      list.push(['online_sales', 'Online Sales']);
+      list.push(['offline_sales', 'Offline POS Sales']);
+    }
+    if (canViewExpenses) {
+      list.push(['expenses', 'Expenses']);
+    }
+    if (canViewSales) {
+      list.push(['best_selling', 'Best-Selling Products']);
+    }
+    list.push(['stock', 'Product Stock']);
+    return list;
+  }, [canViewSales, canViewExpenses]);
+
   const today = new Date();
   const thirtyAgo = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 29);
 
-  const [reportKind, setReportKind] = useState<ReportKind>('sales_summary');
+  const [reportKind, setReportKind] = useState<ReportKind>(
+    canViewSales ? 'sales_summary' : canViewExpenses ? 'expenses' : 'stock'
+  );
   const [preset, setPreset] = useState<'today' | 'weekly' | 'monthly' | 'custom'>('monthly');
   const [startDate, setStartDate] = useState(toISODateString(thirtyAgo));
   const [endDate, setEndDate] = useState(toISODateString(today));
+
+  useEffect(() => {
+    if (!availableReportKinds.some(([k]) => k === reportKind) && availableReportKinds.length > 0) {
+      setReportKind(availableReportKinds[0][0]);
+    }
+  }, [availableReportKinds, reportKind]);
 
   const applyPreset = (p: 'today' | 'weekly' | 'monthly') => {
     setPreset(p);
@@ -154,17 +186,29 @@ export const AdminReportsView: React.FC<AdminReportsViewProps> = ({
     if (reportKind === 'stock') {
       return {
         title: 'Product Stock Valuation Report',
-        headers: ['Product', 'Category', 'Unit', 'Stock', 'Cost Value (INR)', 'Retail Value (INR)'],
+        headers: canViewProfit
+          ? ['Product', 'Category', 'Unit', 'Stock', 'Cost Value (INR)', 'Retail Value (INR)']
+          : ['Product', 'Category', 'Unit', 'Stock', 'Retail Value (INR)'],
         rows: products
           .filter((p) => !p.isArchived)
-          .map((p) => [
-            p.name,
-            p.categoryName,
-            p.unit,
-            p.stock,
-            (p.stock * p.purchaseCost).toFixed(2),
-            (p.stock * p.sellingPrice).toFixed(2),
-          ]),
+          .map((p) =>
+            canViewProfit
+              ? [
+                  p.name,
+                  p.categoryName,
+                  p.unit,
+                  p.stock,
+                  (p.stock * p.purchaseCost).toFixed(2),
+                  (p.stock * p.sellingPrice).toFixed(2),
+                ]
+              : [
+                  p.name,
+                  p.categoryName,
+                  p.unit,
+                  p.stock,
+                  (p.stock * p.sellingPrice).toFixed(2),
+                ]
+          ),
       };
     }
     if (reportKind === 'best_selling') {
@@ -196,16 +240,22 @@ export const AdminReportsView: React.FC<AdminReportsViewProps> = ({
     const sortedDates = Array.from(dailyMap.entries()).sort((a, b) => b[0].localeCompare(a[0]));
     return {
       title: 'Daily Sales & Expense Summary',
-      headers: ['Date', 'Online Sales (INR)', 'Offline POS (INR)', 'Total Sales (INR)', 'Expenses (INR)'],
-      rows: sortedDates.map(([dt, v]) => [
-        dt,
-        v.online.toFixed(2),
-        v.offline.toFixed(2),
-        (v.online + v.offline).toFixed(2),
-        v.expense.toFixed(2),
-      ]),
+      headers: canViewExpenses
+        ? ['Date', 'Online Sales (INR)', 'Offline POS (INR)', 'Total Sales (INR)', 'Expenses (INR)']
+        : ['Date', 'Online Sales (INR)', 'Offline POS (INR)', 'Total Sales (INR)'],
+      rows: sortedDates.map(([dt, v]) =>
+        canViewExpenses
+          ? [
+              dt,
+              v.online.toFixed(2),
+              v.offline.toFixed(2),
+              (v.online + v.offline).toFixed(2),
+              v.expense.toFixed(2),
+            ]
+          : [dt, v.online.toFixed(2), v.offline.toFixed(2), (v.online + v.offline).toFixed(2)]
+      ),
     };
-  }, [reportKind, analytics, products]);
+  }, [reportKind, analytics, products, canViewProfit, canViewExpenses]);
 
   const handleExportCSV = () => {
     downloadCSV(
@@ -216,17 +266,26 @@ export const AdminReportsView: React.FC<AdminReportsViewProps> = ({
   };
 
   const handleExportPDF = () => {
+    const summaryRows: Array<[string, string]> = [];
+    if (canViewSales) {
+      summaryRows.push(
+        ['Online Sales', formatCurrency(analytics.onlineTotal)],
+        ['Offline POS Sales', formatCurrency(analytics.offlineTotal)],
+        ['Total Sales', formatCurrency(analytics.totalSales)]
+      );
+    }
+    if (canViewExpenses) {
+      summaryRows.push(['Recorded Expenses', formatCurrency(analytics.expenseTotal)]);
+    }
+    if (canViewProfit) {
+      summaryRows.push(['Estimated Profit', formatCurrency(analytics.estimatedProfit)]);
+    }
+
     downloadBusinessReportPDF(
       tableSpec.title,
       `Period: ${startDate} to ${endDate}`,
       shop,
-      [
-        ['Online Sales', formatCurrency(analytics.onlineTotal)],
-        ['Offline POS Sales', formatCurrency(analytics.offlineTotal)],
-        ['Total Sales', formatCurrency(analytics.totalSales)],
-        ['Recorded Expenses', formatCurrency(analytics.expenseTotal)],
-        ['Estimated Profit', formatCurrency(analytics.estimatedProfit)],
-      ],
+      summaryRows,
       tableSpec.headers,
       tableSpec.rows
     );
@@ -310,54 +369,53 @@ export const AdminReportsView: React.FC<AdminReportsViewProps> = ({
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Total Sales</p>
-          <p className="mt-1 text-xl font-bold text-slate-900 font-mono tabular-nums">
-            {formatCurrency(analytics.totalSales)}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Online Sales</p>
-          <p className="mt-1 text-xl font-bold text-[#0F5132] font-mono tabular-nums">
-            {formatCurrency(analytics.onlineTotal)}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Offline POS Sales</p>
-          <p className="mt-1 text-xl font-bold text-[#0F5132] font-mono tabular-nums">
-            {formatCurrency(analytics.offlineTotal)}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Expenses</p>
-          <p className="mt-1 text-xl font-bold text-amber-700 font-mono tabular-nums">
-            {formatCurrency(analytics.expenseTotal)}
-          </p>
-        </div>
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <p className="text-xs text-slate-500">Estimated Profit</p>
-          <p
-            className={`mt-1 text-xl font-bold font-mono tabular-nums ${
-              analytics.estimatedProfit >= 0 ? 'text-[#0F5132]' : 'text-red-700'
-            }`}
-          >
-            {formatCurrency(analytics.estimatedProfit)}
-          </p>
-        </div>
+        {canViewSales && (
+          <>
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <p className="text-xs text-slate-500">Total Sales</p>
+              <p className="mt-1 text-xl font-bold text-slate-900 font-mono tabular-nums">
+                {formatCurrency(analytics.totalSales)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <p className="text-xs text-slate-500">Online Sales</p>
+              <p className="mt-1 text-xl font-bold text-[#0F5132] font-mono tabular-nums">
+                {formatCurrency(analytics.onlineTotal)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <p className="text-xs text-slate-500">Offline POS Sales</p>
+              <p className="mt-1 text-xl font-bold text-[#0F5132] font-mono tabular-nums">
+                {formatCurrency(analytics.offlineTotal)}
+              </p>
+            </div>
+          </>
+        )}
+        {canViewExpenses && (
+          <div className="rounded-xl border border-slate-200 bg-white p-4">
+            <p className="text-xs text-slate-500">Expenses</p>
+            <p className="mt-1 text-xl font-bold text-amber-700 font-mono tabular-nums">
+              {formatCurrency(analytics.expenseTotal)}
+            </p>
+          </div>
+        )}
+        {canViewProfit && (
+          <div className="rounded-xl border border-slate-200 bg-white p-4">
+            <p className="text-xs text-slate-500">Estimated Profit</p>
+            <p
+              className={`mt-1 text-xl font-bold font-mono tabular-nums ${
+                analytics.estimatedProfit >= 0 ? 'text-[#0F5132]' : 'text-red-700'
+              }`}
+            >
+              {formatCurrency(analytics.estimatedProfit)}
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Report Type Selector */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-        {(
-          [
-            ['sales_summary', 'Daily Summary'],
-            ['online_sales', 'Online Sales'],
-            ['offline_sales', 'Offline POS Sales'],
-            ['expenses', 'Expenses'],
-            ['best_selling', 'Best-Selling Products'],
-            ['stock', 'Product Stock'],
-          ] as Array<[ReportKind, string]>
-        ).map(([k, label]) => (
+        {availableReportKinds.map(([k, label]) => (
           <button
             key={k}
             type="button"

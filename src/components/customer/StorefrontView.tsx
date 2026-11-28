@@ -14,8 +14,14 @@ import {
   Store,
   X,
 } from 'lucide-react';
-import type { CartItem, Category, Product, ShopSettings } from '../../types';
+import type { CartItem, Category, Product, ProductUnitOption, ShopSettings } from '../../types';
 import { STORE_HERO_IMAGE, formatCurrency } from '../../lib/format';
+import {
+  getCartItemKey,
+  getEffectiveProductUnitOptions,
+  getMaxPurchasablePacks,
+  resolveProductUnitSelection,
+} from '../../lib/productUnits';
 import { StoreImage } from '../StoreImage';
 
 interface StorefrontViewProps {
@@ -24,8 +30,8 @@ interface StorefrontViewProps {
   products: Product[];
   loading: boolean;
   cart: CartItem[];
-  onAddToCart: (product: Product, qty?: number) => void;
-  onUpdateCartQty: (productId: string, qty: number) => void;
+  onAddToCart: (product: Product, qty?: number, selectedUnit?: ProductUnitOption) => void;
+  onUpdateCartQty: (productId: string, qty: number, unitOptionId?: string) => void;
   onOpenCart: () => void;
 }
 
@@ -41,9 +47,42 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
-  const [detailProduct, setDetailProduct] = useState<Product | null>(null);
+  const [selectedUnitByProduct, setSelectedUnitByProduct] = useState<Record<string, string>>({});
+  const [detailProductId, setDetailProductId] = useState<string | null>(null);
+  const [detailUnitId, setDetailUnitId] = useState<string | undefined>(undefined);
   const [detailQty, setDetailQty] = useState(1);
   const [bannerIndex, setBannerIndex] = useState(0);
+
+  const detailProduct = useMemo(() => {
+    if (!detailProductId) return null;
+    const found = products.find((p) => p.id === detailProductId);
+    if (!found || !found.isPublished || found.isArchived) return null;
+    return found;
+  }, [detailProductId, products]);
+
+  useEffect(() => {
+    if (detailProductId && !detailProduct) {
+      setDetailProductId(null);
+    }
+  }, [detailProductId, detailProduct]);
+
+  const detailSelectedUnit = useMemo(() => {
+    if (!detailProduct) return null;
+    return resolveProductUnitSelection(detailProduct, detailUnitId);
+  }, [detailProduct, detailUnitId]);
+
+  const detailMaxPacks = useMemo(() => {
+    if (!detailProduct || !detailSelectedUnit) return 0;
+    return getMaxPurchasablePacks(detailProduct.stock, detailSelectedUnit);
+  }, [detailProduct, detailSelectedUnit]);
+
+  useEffect(() => {
+    if (detailProduct && detailMaxPacks > 0 && detailQty > detailMaxPacks) {
+      setDetailQty(detailMaxPacks);
+    } else if (detailProduct && detailMaxPacks === 0) {
+      setDetailQty(1);
+    }
+  }, [detailProduct, detailMaxPacks, detailQty]);
 
   const banners = useMemo(() => {
     const list = (shop.bannerImages || []).filter((url) => Boolean(url && url.trim()));
@@ -92,8 +131,18 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
     return visibleProducts.filter((p) => p.isFeatured);
   }, [visibleProducts, selectedCategory, searchQuery]);
 
-  const getCartQuantity = (productId: string) =>
-    cart.find((item) => item.product.id === productId)?.quantity || 0;
+  const getProductActiveUnit = (product: Product): ProductUnitOption =>
+    resolveProductUnitSelection(product, selectedUnitByProduct[product.id]);
+
+  const getCartQuantity = (productId: string, unitOptionId?: string) =>
+    cart.find((item) => getCartItemKey(item.product.id, item.selectedUnit) === getCartItemKey(productId, unitOptionId))?.quantity || 0;
+
+  const openDetailModal = (product: Product) => {
+    const activeUnit = getProductActiveUnit(product);
+    setDetailProductId(product.id);
+    setDetailUnitId(activeUnit.id);
+    setDetailQty(1);
+  };
 
   return (
     <div className="space-y-8 pb-24 lg:pb-12">
@@ -274,8 +323,11 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
           </div>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             {featuredProducts.slice(0, 8).map((product) => {
-              const inCartQty = getCartQuantity(product.id);
-              const isOutOfStock = product.stock <= 0;
+              const unitOptions = getEffectiveProductUnitOptions(product);
+              const activeUnit = getProductActiveUnit(product);
+              const maxPacks = getMaxPurchasablePacks(product.stock, activeUnit);
+              const isOutOfStock = maxPacks <= 0;
+              const inCartQty = getCartQuantity(product.id, activeUnit.id);
               return (
                 <article
                   key={`feat-${product.id}`}
@@ -283,50 +335,69 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={() => {
-                      setDetailProduct(product);
-                      setDetailQty(1);
-                    }}
-                    className="aspect-[4/3] w-full bg-stone-100 overflow-hidden text-left"
+                    onClick={() => openDetailModal(product)}
+                    className="relative aspect-[4/3] w-full bg-stone-100 overflow-hidden text-left"
                   >
                     <StoreImage
                       src={product.imageUrl}
                       alt={product.name}
                       fallbackLabel={product.name}
-                      className="w-full h-full object-cover"
+                      className={`w-full h-full object-cover ${isOutOfStock ? 'opacity-65 grayscale-[30%]' : ''}`}
                     />
+                    {isOutOfStock && (
+                      <div className="absolute inset-x-0 bottom-0 bg-red-900/85 text-white text-[11px] font-semibold text-center py-1 tracking-wide">
+                        OUT OF STOCK
+                      </div>
+                    )}
                   </button>
                   <div className="p-3.5 space-y-2 flex-1 flex flex-col justify-between">
                     <div>
                       <p className="text-[11px] font-medium text-amber-800 flex items-center gap-1">
                         <Star className="w-3 h-3 fill-amber-400 text-amber-500" />
-                        Featured · {product.unit}
+                        Featured · {activeUnit.label}
                       </p>
                       <button
                         type="button"
-                        onClick={() => {
-                          setDetailProduct(product);
-                          setDetailQty(1);
-                        }}
+                        onClick={() => openDetailModal(product)}
                         className="mt-0.5 text-left text-sm font-semibold text-stone-900 line-clamp-2 hover:text-[#0F5132]"
                       >
                         {product.name}
                       </button>
                     </div>
                     <div className="space-y-2">
+                      {unitOptions.length > 1 && (
+                        <div className="flex flex-wrap gap-1">
+                          {unitOptions.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() =>
+                                setSelectedUnitByProduct((prev) => ({ ...prev, [product.id]: opt.id }))
+                              }
+                              className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors ${
+                                activeUnit.id === opt.id
+                                  ? 'border-[#0F5132] bg-[#0F5132] text-white'
+                                  : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                       <div className="flex items-baseline justify-between gap-2">
                         <span className="text-base font-bold text-stone-900 font-mono tabular-nums">
-                          {formatCurrency(product.sellingPrice)}
+                          {formatCurrency(activeUnit.sellingPrice)}
                         </span>
                         <span className={`text-[11px] font-medium ${isOutOfStock ? 'text-red-700' : 'text-emerald-800'}`}>
-                          {isOutOfStock ? 'Out of Stock' : `${product.stock} left`}
+                          {isOutOfStock ? 'Out of Stock' : `${product.stock} ${product.unit} left`}
                         </span>
                       </div>
                       {inCartQty > 0 ? (
                         <div className="flex items-center justify-between rounded-lg border border-[#0F5132]/30 bg-emerald-50 px-1.5 py-1">
                           <button
                             type="button"
-                            onClick={() => onUpdateCartQty(product.id, inCartQty - 1)}
+                            onClick={() => onUpdateCartQty(product.id, inCartQty - 1, activeUnit.id)}
                             className="w-8 h-8 rounded-md flex items-center justify-center text-[#0F5132] hover:bg-emerald-100"
                             aria-label={`Decrease quantity of ${product.name}`}
                           >
@@ -341,8 +412,8 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                           </button>
                           <button
                             type="button"
-                            disabled={inCartQty >= product.stock}
-                            onClick={() => onUpdateCartQty(product.id, inCartQty + 1)}
+                            disabled={inCartQty >= maxPacks}
+                            onClick={() => onUpdateCartQty(product.id, inCartQty + 1, activeUnit.id)}
                             className="w-8 h-8 rounded-md flex items-center justify-center text-[#0F5132] hover:bg-emerald-100 disabled:opacity-40"
                             aria-label={`Increase quantity of ${product.name}`}
                           >
@@ -353,7 +424,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                         <button
                           type="button"
                           disabled={isOutOfStock || !shop.isOpen}
-                          onClick={() => onAddToCart(product, 1)}
+                          onClick={() => onAddToCart(product, 1, activeUnit)}
                           className="w-full rounded-lg bg-[#0F5132] py-2 px-3 text-xs font-medium text-white hover:bg-[#0c4228] disabled:bg-stone-200 disabled:text-stone-500 min-h-[38px]"
                         >
                           {!shop.isOpen ? 'Store Closed' : isOutOfStock ? 'Out of Stock' : 'Add to Cart'}
@@ -408,8 +479,11 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
       ) : (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 sm:gap-6">
           {visibleProducts.map((product) => {
-            const inCartQty = getCartQuantity(product.id);
-            const isOutOfStock = product.stock <= 0;
+            const unitOptions = getEffectiveProductUnitOptions(product);
+            const activeUnit = getProductActiveUnit(product);
+            const maxPacks = getMaxPurchasablePacks(product.stock, activeUnit);
+            const inCartQty = getCartQuantity(product.id, activeUnit.id);
+            const isOutOfStock = maxPacks <= 0;
             const isLowStock = product.stock > 0 && product.stock <= product.lowStockThreshold;
 
             return (
@@ -419,34 +493,35 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
               >
                 <button
                   type="button"
-                  onClick={() => {
-                    setDetailProduct(product);
-                    setDetailQty(1);
-                  }}
-                  className="aspect-[4/3] w-full bg-stone-100 overflow-hidden text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5132]"
+                  onClick={() => openDetailModal(product)}
+                  className="relative aspect-[4/3] w-full bg-stone-100 overflow-hidden text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5132]"
                 >
                   <StoreImage
                     src={product.imageUrl}
                     alt={product.name}
                     fallbackLabel={product.name}
-                    className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                    className={`w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03] ${
+                      isOutOfStock ? 'opacity-65 grayscale-[30%]' : ''
+                    }`}
                   />
+                  {isOutOfStock && (
+                    <div className="absolute inset-x-0 bottom-0 bg-red-900/85 text-white text-[11px] font-semibold text-center py-1 tracking-wide">
+                      OUT OF STOCK
+                    </div>
+                  )}
                 </button>
 
                 <div className="p-3.5 sm:p-4 flex-1 flex flex-col justify-between gap-3">
                   <div>
                     <div className="flex items-center gap-1.5 text-[11px] text-stone-500 truncate">
-                      <span className="truncate">{product.categoryName}</span>
+                      <span className="truncate">{product.categoryName || 'General'}</span>
                       <span aria-hidden="true">·</span>
-                      <span className="shrink-0">{product.unit}</span>
+                      <span className="shrink-0">{activeUnit.label}</span>
                     </div>
 
                     <button
                       type="button"
-                      onClick={() => {
-                        setDetailProduct(product);
-                        setDetailQty(1);
-                      }}
+                      onClick={() => openDetailModal(product)}
                       className="mt-1 text-left text-sm sm:text-[15px] font-semibold text-stone-900 line-clamp-2 hover:text-[#0F5132]"
                     >
                       {product.name}
@@ -454,9 +529,30 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                   </div>
 
                   <div className="space-y-2.5">
+                    {unitOptions.length > 1 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {unitOptions.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setSelectedUnitByProduct((prev) => ({ ...prev, [product.id]: opt.id }))
+                            }
+                            className={`px-2 py-1 rounded text-[11px] font-medium border transition-colors ${
+                              activeUnit.id === opt.id
+                                ? 'border-[#0F5132] bg-[#0F5132] text-white'
+                                : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
                     <div className="flex items-baseline justify-between gap-2">
                       <span className="text-base font-bold text-stone-900 font-mono tabular-nums">
-                        {formatCurrency(product.sellingPrice)}
+                        {formatCurrency(activeUnit.sellingPrice)}
                       </span>
                       <span
                         className={`text-[11px] font-medium tabular-nums ${
@@ -470,8 +566,8 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                         {isOutOfStock
                           ? 'Out of Stock'
                           : isLowStock
-                            ? `Only ${product.stock} left`
-                            : `${product.stock} in stock`}
+                            ? `Only ${product.stock} ${product.unit} left`
+                            : `${product.stock} ${product.unit} in stock`}
                       </span>
                     </div>
 
@@ -479,7 +575,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                       <div className="flex items-center justify-between rounded-lg border border-[#0F5132]/30 bg-emerald-50/70 px-1.5 py-1">
                         <button
                           type="button"
-                          onClick={() => onUpdateCartQty(product.id, inCartQty - 1)}
+                          onClick={() => onUpdateCartQty(product.id, inCartQty - 1, activeUnit.id)}
                           className="w-9 h-9 rounded-md flex items-center justify-center text-[#0F5132] hover:bg-emerald-100"
                           aria-label={`Decrease quantity of ${product.name}`}
                         >
@@ -494,8 +590,8 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={inCartQty >= product.stock}
-                          onClick={() => onUpdateCartQty(product.id, inCartQty + 1)}
+                          disabled={inCartQty >= maxPacks}
+                          onClick={() => onUpdateCartQty(product.id, inCartQty + 1, activeUnit.id)}
                           className="w-9 h-9 rounded-md flex items-center justify-center text-[#0F5132] hover:bg-emerald-100 disabled:opacity-40"
                           aria-label={`Increase quantity of ${product.name}`}
                         >
@@ -506,7 +602,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                       <button
                         type="button"
                         disabled={isOutOfStock || !shop.isOpen}
-                        onClick={() => onAddToCart(product, 1)}
+                        onClick={() => onAddToCart(product, 1, activeUnit)}
                         className="w-full rounded-lg bg-[#0F5132] py-2.5 px-3 text-xs sm:text-sm font-medium text-white hover:bg-[#0c4228] disabled:bg-stone-200 disabled:text-stone-500 transition-colors min-h-[42px] whitespace-nowrap"
                       >
                         {!shop.isOpen ? 'Store Closed' : isOutOfStock ? 'Out of Stock' : 'Add to Cart'}
@@ -521,7 +617,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
       )}
 
       {/* Product Detail Modal */}
-      {detailProduct && (
+      {detailProduct && detailSelectedUnit && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
           <div className="w-full max-w-2xl rounded-2xl bg-white border border-stone-200 shadow-xl overflow-hidden grid grid-cols-1 md:grid-cols-2">
             <div className="aspect-[4/3] md:aspect-auto bg-stone-100 relative">
@@ -536,11 +632,11 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
               <div>
                 <div className="flex items-start justify-between gap-3">
                   <div className="text-xs text-stone-500">
-                    {detailProduct.categoryName} · {detailProduct.unit}
+                    {detailProduct.categoryName || 'General'} · {detailSelectedUnit.label}
                   </div>
                   <button
                     type="button"
-                    onClick={() => setDetailProduct(null)}
+                    onClick={() => setDetailProductId(null)}
                     className="p-1.5 text-stone-500 hover:text-stone-900 rounded-lg"
                     aria-label="Close product details"
                   >
@@ -550,20 +646,51 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
 
                 <h2 className="mt-2 text-xl font-bold text-stone-900">{detailProduct.name}</h2>
                 <p className="mt-2 text-2xl font-bold text-[#0F5132] font-mono tabular-nums">
-                  {formatCurrency(detailProduct.sellingPrice)}
+                  {formatCurrency(detailSelectedUnit.sellingPrice)}
                   <span className="text-xs font-sans font-normal text-stone-500 ml-1.5">
-                    per {detailProduct.unit}
+                    for {detailSelectedUnit.label}
                   </span>
                 </p>
+
+                {getEffectiveProductUnitOptions(detailProduct).length > 1 && (
+                  <div className="mt-4 space-y-1.5">
+                    <p className="text-xs font-medium text-stone-700">Select Pack / Unit</p>
+                    <div className="flex flex-wrap gap-2">
+                      {getEffectiveProductUnitOptions(detailProduct).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setDetailUnitId(opt.id);
+                            setSelectedUnitByProduct((prev) => ({
+                              ...prev,
+                              [detailProduct.id]: opt.id,
+                            }));
+                            setDetailQty(1);
+                          }}
+                          className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                            detailSelectedUnit.id === opt.id
+                              ? 'border-[#0F5132] bg-[#0F5132] text-white'
+                              : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                          }`}
+                        >
+                          {opt.label} · {formatCurrency(opt.sellingPrice)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <p className="mt-3 text-sm text-stone-600 leading-relaxed">
-                  {detailProduct.description || 'Quality everyday store essential stocked fresh at KHAN VARIETY STORE.'}
+                  {detailProduct.description ||
+                    `Quality everyday store essential stocked fresh at ${shop.shopName}.`}
                 </p>
 
                 <div className="mt-4 pt-4 border-t border-stone-100 text-xs text-stone-600 space-y-1">
                   <p>
                     Availability:{' '}
-                    <strong className={detailProduct.stock > 0 ? 'text-emerald-800' : 'text-red-700'}>
-                      {detailProduct.stock > 0
+                    <strong className={detailMaxPacks > 0 ? 'text-emerald-800' : 'text-red-700'}>
+                      {detailMaxPacks > 0
                         ? `${detailProduct.stock} ${detailProduct.unit} available`
                         : 'Out of Stock'}
                     </strong>
@@ -572,7 +699,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 </div>
               </div>
 
-              {detailProduct.stock > 0 && shop.isOpen && (
+              {detailMaxPacks > 0 && shop.isOpen ? (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between border border-stone-200 rounded-lg px-3 py-1.5">
                     <span className="text-xs font-medium text-stone-600">Quantity</span>
@@ -590,7 +717,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={() => setDetailQty((q) => Math.min(detailProduct.stock, q + 1))}
+                        onClick={() => setDetailQty((q) => Math.min(detailMaxPacks, q + 1))}
                         className="w-9 h-9 rounded-md flex items-center justify-center hover:bg-stone-100"
                         aria-label="Increase quantity"
                       >
@@ -601,14 +728,22 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      onAddToCart(detailProduct, detailQty);
-                      setDetailProduct(null);
+                      onAddToCart(detailProduct, detailQty, detailSelectedUnit);
+                      setDetailProductId(null);
                     }}
                     className="w-full rounded-lg bg-[#0F5132] py-3 text-sm font-medium text-white hover:bg-[#0c4228] min-h-[44px]"
                   >
-                    Add {detailQty} to Cart · {formatCurrency(detailProduct.sellingPrice * detailQty)}
+                    Add {detailQty} to Cart · {formatCurrency(detailSelectedUnit.sellingPrice * detailQty)}
                   </button>
                 </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  className="w-full rounded-lg bg-stone-200 text-stone-600 py-3 text-sm font-medium cursor-not-allowed min-h-[44px]"
+                >
+                  {!shop.isOpen ? 'Store Currently Closed' : 'Out of Stock'}
+                </button>
               )}
             </div>
           </div>

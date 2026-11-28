@@ -2,23 +2,30 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocFromServer,
+  getDocs,
+  limit,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
-import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
-import { db, firebaseDiagnostics, storage } from '../firebase';
+import { deleteObject, getDownloadURL, getStorage, ref, uploadBytesResumable } from 'firebase/storage';
+import { db, firebaseApp, firebaseDiagnostics, storage } from '../firebase';
 import type {
   CartItem,
   Category,
   Expense,
   ExpenseCategory,
+  OfflineSale,
   Order,
   OrderItem,
   OrderStatus,
   Product,
+  ProductUnitOption,
   ShopSettings,
   StockAdjustmentReason,
 } from '../types';
@@ -30,6 +37,12 @@ import {
   generateOrderNumber,
   generateSaleNumber,
 } from './format';
+import {
+  formatReadableFirebaseError,
+  resolveProductUnitSelection,
+  sanitizeUnitOptions,
+} from './productUnits';
+import { recordAuditLog, touchMemberLastActive, type ActorAuditInfo } from './teamOperations';
 
 export async function placeCustomerOrder(params: {
   customerId: string;
@@ -59,7 +72,11 @@ export async function placeCustomerOrder(params: {
       const productSnaps = [];
       for (const ci of cartItems) {
         const snap = await tx.get(doc(db, 'products', ci.product.id));
-        productSnaps.push({ snap, requestedQty: ci.quantity });
+        productSnaps.push({
+          snap,
+          requestedQty: ci.quantity,
+          requestedUnitId: ci.selectedUnit?.id,
+        });
       }
 
       let totalAmount = 0;
@@ -68,13 +85,14 @@ export async function placeCustomerOrder(params: {
         productId: string;
         productName: string;
         unit: string;
+        packSummary: string;
         prevStock: number;
         newStock: number;
         reduced: number;
         lowThreshold: number;
       }> = [];
 
-      for (const { snap, requestedQty } of productSnaps) {
+      for (const { snap, requestedQty, requestedUnitId } of productSnaps) {
         if (!snap.exists()) {
           throw new Error('One of the products in your cart is no longer available.');
         }
@@ -82,24 +100,41 @@ export async function placeCustomerOrder(params: {
         if (!prod.isPublished || prod.isArchived) {
           throw new Error(`${prod.name} is currently unavailable.`);
         }
+        if (prod.stock <= 0) {
+          throw new Error(`${prod.name} is out of stock and cannot be purchased.`);
+        }
         if (requestedQty <= 0 || !Number.isFinite(requestedQty)) {
           throw new Error(`Invalid quantity for ${prod.name}.`);
         }
-        if (prod.stock < requestedQty) {
-          throw new Error(`Insufficient stock for ${prod.name}. Only ${prod.stock} ${prod.unit} available.`);
+
+        const selectedOption = resolveProductUnitSelection(prod, requestedUnitId);
+        if (!Number.isFinite(selectedOption.sellingPrice) || selectedOption.sellingPrice <= 0) {
+          throw new Error(`Price not configured for ${prod.name} (${selectedOption.label}).`);
+        }
+        const requiredStock = Number((requestedQty * selectedOption.stockDeduct).toFixed(3));
+        if (prod.stock + 1e-6 < requiredStock) {
+          throw new Error(
+            `Insufficient stock for ${prod.name} (${selectedOption.label}). Only ${prod.stock} ${prod.unit} available.`
+          );
         }
 
-        const newStock = Number((prod.stock - requestedQty).toFixed(3));
-        const lineTotal = Number((prod.sellingPrice * requestedQty).toFixed(2));
+        const newStock = Math.max(0, Number((prod.stock - requiredStock).toFixed(3)));
+        const lineTotal = Number((selectedOption.sellingPrice * requestedQty).toFixed(2));
+        const unitPurchaseCost = Number(
+          ((Number(prod.purchaseCost) || 0) * selectedOption.stockDeduct).toFixed(2)
+        );
         totalAmount += lineTotal;
 
         snapshotItems.push({
           productId: prod.id,
           productName: prod.name,
-          unit: prod.unit,
+          unit: selectedOption.unit,
+          unitOptionId: selectedOption.id,
+          unitLabel: selectedOption.label,
+          stockDeduct: selectedOption.stockDeduct,
           quantity: requestedQty,
-          sellingPrice: prod.sellingPrice,
-          purchaseCost: prod.purchaseCost,
+          sellingPrice: selectedOption.sellingPrice,
+          purchaseCost: unitPurchaseCost,
           lineTotal,
         });
 
@@ -107,9 +142,10 @@ export async function placeCustomerOrder(params: {
           productId: prod.id,
           productName: prod.name,
           unit: prod.unit,
+          packSummary: `${selectedOption.label} × ${requestedQty}`,
           prevStock: prod.stock,
           newStock,
-          reduced: requestedQty,
+          reduced: requiredStock,
           lowThreshold: prod.lowStockThreshold,
         });
       }
@@ -137,7 +173,7 @@ export async function placeCustomerOrder(params: {
           reducedQuantity: upd.reduced,
           newStock: upd.newStock,
           reason: 'Online Order',
-          note: `Order ${orderNumber}`,
+          note: `Order ${orderNumber} (${upd.packSummary})`,
           actorId: customerId,
           createdAt: serverTimestamp(),
         });
@@ -260,12 +296,13 @@ export async function cancelCustomerOrder(order: Order): Promise<void> {
 export async function updateOrderByOwner(params: {
   order: Order;
   actorId: string;
+  actor?: ActorAuditInfo;
   newStatus?: OrderStatus;
   markPaid?: boolean;
   restockItems?: boolean;
   shopSettings?: ShopSettings;
 }): Promise<void> {
-  const { order, actorId, newStatus, markPaid, restockItems, shopSettings } = params;
+  const { order, actorId, actor, newStatus, markPaid, restockItems, shopSettings } = params;
   try {
     await runTransaction(db, async (tx) => {
       const orderRef = doc(db, 'orders', order.id);
@@ -306,7 +343,10 @@ export async function updateOrderByOwner(params: {
           if (pSnap.exists()) {
             const p = pSnap.data() as Product;
             const prev = p.stock;
-            const next = Number((prev + item.quantity).toFixed(3));
+            const stockRestoreQty = Number(
+              (item.quantity * (Number(item.stockDeduct) > 0 ? Number(item.stockDeduct) : 1)).toFixed(3)
+            );
+            const next = Number((prev + stockRestoreQty).toFixed(3));
             tx.update(doc(db, 'products', p.id), {
               stock: next,
               updatedAt: serverTimestamp(),
@@ -319,7 +359,7 @@ export async function updateOrderByOwner(params: {
               productName: p.name,
               unit: p.unit,
               previousStock: prev,
-              addedQuantity: item.quantity,
+              addedQuantity: stockRestoreQty,
               reducedQuantity: 0,
               newStock: next,
               reason: 'Order Restock',
@@ -352,7 +392,7 @@ export async function updateOrderByOwner(params: {
             title: `Order ${currentOrder.orderNumber}: ${newStatus}`,
             message:
               newStatus === 'Ready for Pickup'
-                ? `Your order ${currentOrder.orderNumber} is ready for pickup at ${shopSettings?.shopName || 'KHAN VARIETY STORE'}. Please pay ₹${currentOrder.totalAmount.toFixed(2)} in cash.`
+                ? `Your order ${currentOrder.orderNumber} is ready for pickup at ${shopSettings?.shopName || 'AAHAN SHOP & SAVE GROCERY'}. Please pay ₹${currentOrder.totalAmount.toFixed(2)} in cash.`
                 : `Your order ${currentOrder.orderNumber} status updated to ${newStatus}.`,
             orderId: currentOrder.id,
             orderNumber: currentOrder.orderNumber,
@@ -366,6 +406,19 @@ export async function updateOrderByOwner(params: {
         }
       }
     });
+    const auditActor: ActorAuditInfo = actor || { uid: actorId, name: 'Team / Owner', roleLabel: 'Panel' };
+    const parts: string[] = [];
+    if (newStatus) parts.push(`status -> ${newStatus}`);
+    if (markPaid) parts.push('payment -> Paid');
+    if (restockItems) parts.push('restocked items');
+    void recordAuditLog({
+      actor: auditActor,
+      action: 'ORDER_UPDATED',
+      summary: `Order ${order.orderNumber}: ${parts.join(', ') || 'updated'}`,
+      targetId: order.id,
+      targetName: order.orderNumber,
+    });
+    void touchMemberLastActive(auditActor.uid);
   } catch (error) {
     if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
       throw error;
@@ -381,14 +434,15 @@ export async function adjustProductStock(params: {
   reason: StockAdjustmentReason;
   note?: string;
   actorId: string;
+  actor?: ActorAuditInfo;
 }): Promise<{ previousStock: number; newStock: number }> {
-  const { productId, mode, quantity, reason, note, actorId } = params;
+  const { productId, mode, quantity, reason, note, actorId, actor } = params;
   if (!Number.isFinite(quantity) || quantity < 0) {
     throw new Error('Quantity cannot be negative.');
   }
 
   try {
-    return await runTransaction(db, async (tx) => {
+    const result = await runTransaction(db, async (tx) => {
       const prodRef = doc(db, 'products', productId);
       const snap = await tx.get(prodRef);
       if (!snap.exists()) throw new Error('Product not found.');
@@ -463,6 +517,17 @@ export async function adjustProductStock(params: {
 
       return { previousStock: prev, newStock: next };
     });
+
+    const auditActor: ActorAuditInfo = actor || { uid: actorId, name: 'Team / Owner', roleLabel: 'Panel' };
+    const signedDelta = mode === 'add' ? `+${quantity}` : mode === 'reduce' ? `-${quantity}` : `= ${quantity}`;
+    void recordAuditLog({
+      actor: auditActor,
+      action: 'STOCK_ADJUSTED',
+      summary: `Adjusted stock (${signedDelta}, ${result.previousStock} -> ${result.newStock}) · Reason: ${reason}`,
+      targetId: productId,
+    });
+    void touchMemberLastActive(auditActor.uid);
+    return result;
   } catch (error) {
     if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
       throw error;
@@ -477,19 +542,24 @@ export async function createOfflineSale(params: {
   customerName?: string;
   customerMobile?: string;
   actorId: string;
+  actor?: ActorAuditInfo;
 }): Promise<{ saleId: string; saleNumber: string; totalAmount: number; changeGiven: number }> {
-  const { items, cashReceived, customerName, customerMobile, actorId } = params;
+  const { items, cashReceived, customerName, customerMobile, actorId, actor } = params;
   if (!items.length) throw new Error('Add at least one product to complete an offline sale.');
 
   const saleId = generateDocumentId('pos');
   const saleNumber = generateSaleNumber();
 
   try {
-    return await runTransaction(db, async (tx) => {
+    const result = await runTransaction(db, async (tx) => {
       const snaps = [];
       for (const ci of items) {
         const snap = await tx.get(doc(db, 'products', ci.product.id));
-        snaps.push({ snap, qty: ci.quantity });
+        snaps.push({
+          snap,
+          qty: ci.quantity,
+          requestedUnitId: ci.selectedUnit?.id,
+        });
       }
 
       let totalAmount = 0;
@@ -498,30 +568,45 @@ export async function createOfflineSale(params: {
         productId: string;
         productName: string;
         unit: string;
+        packSummary: string;
         prev: number;
         next: number;
         reduced: number;
         lowThreshold: number;
       }> = [];
 
-      for (const { snap, qty } of snaps) {
+      for (const { snap, qty, requestedUnitId } of snaps) {
         if (!snap.exists()) throw new Error('Product no longer exists.');
         const p = snap.data() as Product;
-        if (qty <= 0) throw new Error(`Invalid quantity for ${p.name}.`);
-        if (p.stock < qty) {
-          throw new Error(`Not enough stock for ${p.name}. Available: ${p.stock} ${p.unit}.`);
+        if (qty <= 0 || !Number.isFinite(qty)) throw new Error(`Invalid quantity for ${p.name}.`);
+
+        const selectedOption = resolveProductUnitSelection(p, requestedUnitId);
+        if (!Number.isFinite(selectedOption.sellingPrice) || selectedOption.sellingPrice <= 0) {
+          throw new Error(`Invalid selling price configured for ${p.name}.`);
         }
-        const next = Number((p.stock - qty).toFixed(3));
-        const lineTotal = Number((p.sellingPrice * qty).toFixed(2));
+        const requiredStock = Number((qty * selectedOption.stockDeduct).toFixed(3));
+        if (p.stock + 1e-6 < requiredStock) {
+          throw new Error(
+            `Not enough stock for ${p.name} (${selectedOption.label}). Available: ${p.stock} ${p.unit}.`
+          );
+        }
+        const next = Math.max(0, Number((p.stock - requiredStock).toFixed(3)));
+        const lineTotal = Number((selectedOption.sellingPrice * qty).toFixed(2));
+        const unitPurchaseCost = Number(
+          ((Number(p.purchaseCost) || 0) * selectedOption.stockDeduct).toFixed(2)
+        );
         totalAmount += lineTotal;
 
         saleItems.push({
           productId: p.id,
           productName: p.name,
-          unit: p.unit,
+          unit: selectedOption.unit,
+          unitOptionId: selectedOption.id,
+          unitLabel: selectedOption.label,
+          stockDeduct: selectedOption.stockDeduct,
           quantity: qty,
-          sellingPrice: p.sellingPrice,
-          purchaseCost: p.purchaseCost,
+          sellingPrice: selectedOption.sellingPrice,
+          purchaseCost: unitPurchaseCost,
           lineTotal,
         });
 
@@ -529,9 +614,10 @@ export async function createOfflineSale(params: {
           productId: p.id,
           productName: p.name,
           unit: p.unit,
+          packSummary: `${selectedOption.label} × ${qty}`,
           prev: p.stock,
           next,
-          reduced: qty,
+          reduced: requiredStock,
           lowThreshold: p.lowStockThreshold,
         });
       }
@@ -559,7 +645,7 @@ export async function createOfflineSale(params: {
           reducedQuantity: op.reduced,
           newStock: op.next,
           reason: 'Offline Sale',
-          note: `POS Receipt ${saleNumber}`,
+          note: `POS Receipt ${saleNumber} (${op.packSummary})`,
           actorId,
           createdAt: serverTimestamp(),
         });
@@ -607,6 +693,17 @@ export async function createOfflineSale(params: {
 
       return { saleId, saleNumber, totalAmount, changeGiven };
     });
+
+    const auditActor: ActorAuditInfo = actor || { uid: actorId, name: 'Team / Owner', roleLabel: 'Panel' };
+    void recordAuditLog({
+      actor: auditActor,
+      action: 'OFFLINE_SALE_CREATED',
+      summary: `Offline POS sale ${result.saleNumber} for ₹${result.totalAmount.toFixed(2)} (${items.length} item(s))`,
+      targetId: result.saleId,
+      targetName: result.saleNumber,
+    });
+    void touchMemberLastActive(auditActor.uid);
+    return result;
   } catch (error) {
     if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
       throw error;
@@ -637,17 +734,21 @@ export async function deleteStorageImageByUrl(url?: string): Promise<void> {
 export async function saveProductWithAudit(params: {
   existingId?: string;
   actorId: string;
+  actor?: ActorAuditInfo;
   name: string;
-  description: string;
-  categoryId: string;
-  categoryName: string;
+  description?: string;
+  barcode?: string;
+  otherDetails?: string;
+  categoryId?: string;
+  categoryName?: string;
   sellingPrice: number;
-  purchaseCost: number;
-  stock: number;
+  purchaseCost?: number;
+  stock?: number;
   stockEdited: boolean;
-  lowStockThreshold: number;
-  unit: Product['unit'];
-  imageUrl: string;
+  lowStockThreshold?: number;
+  unit?: Product['unit'];
+  unitPrices?: ProductUnitOption[];
+  imageUrl?: string;
   isPublished: boolean;
   isArchived: boolean;
   isFeatured?: boolean;
@@ -658,17 +759,21 @@ export async function saveProductWithAudit(params: {
   const {
     existingId,
     actorId,
+    actor,
     name,
-    description,
-    categoryId,
-    categoryName,
+    description = '',
+    barcode = '',
+    otherDetails = '',
+    categoryId = '',
+    categoryName = '',
     sellingPrice,
-    purchaseCost,
-    stock,
+    purchaseCost = 0,
+    stock = 0,
     stockEdited,
-    lowStockThreshold,
-    unit,
-    imageUrl,
+    lowStockThreshold = 0,
+    unit = 'Piece',
+    unitPrices,
+    imageUrl = '',
     isPublished,
     isArchived,
     isFeatured = false,
@@ -681,22 +786,48 @@ export async function saveProductWithAudit(params: {
   if (!cleanName) {
     throw new Error('Product name is required.');
   }
-  if (!categoryId || !categoryName.trim()) {
-    throw new Error('Please select a category.');
+
+  const safeUnit: Product['unit'] = unit || 'Piece';
+  const cleanedUnitPrices = sanitizeUnitOptions(unitPrices, safeUnit);
+  const rawSell = Number(sellingPrice);
+  const effectiveSellingPrice =
+    Number.isFinite(rawSell) && rawSell > 0
+      ? Number(rawSell.toFixed(2))
+      : cleanedUnitPrices.length > 0
+        ? cleanedUnitPrices[0].sellingPrice
+        : 0;
+
+  if (!Number.isFinite(effectiveSellingPrice) || effectiveSellingPrice <= 0) {
+    throw new Error('Please enter a valid selling price greater than 0.');
   }
-  if (!Number.isFinite(sellingPrice) || sellingPrice < 0) {
-    throw new Error('Selling price must be 0 or greater.');
+
+  const safeCost = Number.isFinite(Number(purchaseCost)) ? Number(purchaseCost) : 0;
+  if (safeCost < 0) {
+    throw new Error('Purchase price cannot be negative.');
   }
-  if (!Number.isFinite(purchaseCost) || purchaseCost < 0) {
-    throw new Error('Purchase price must be 0 or greater.');
-  }
-  if (!Number.isFinite(stock) || stock < 0) {
+
+  const safeStock = Number.isFinite(Number(stock)) ? Number(stock) : 0;
+  if (safeStock < 0) {
     throw new Error('Stock quantity cannot be negative.');
   }
-  if (!Number.isFinite(lowStockThreshold) || lowStockThreshold < 0) {
+
+  const safeLowStock = Number.isFinite(Number(lowStockThreshold)) ? Number(lowStockThreshold) : 0;
+  if (safeLowStock < 0) {
     throw new Error('Low stock alert quantity cannot be negative.');
   }
-  const safeDisplayOrder = Number.isFinite(displayOrder) && displayOrder >= 0 ? Math.round(displayOrder) : 0;
+
+  const trimmedCatId = categoryId.trim();
+  const isValidCatId = /^[a-zA-Z0-9_-]{1,128}$/.test(trimmedCatId);
+  const resolvedCategoryId = isValidCatId ? trimmedCatId : 'general';
+  const resolvedCategoryName = (
+    (isValidCatId ? categoryName.trim() : 'General') || 'General'
+  ).slice(0, 60);
+  const cleanBarcode = barcode.trim().slice(0, 80);
+  const cleanOtherDetails = otherDetails.trim().slice(0, 500);
+  const cleanDescription = description.trim().slice(0, 1000);
+  const cleanImageUrl = imageUrl.trim().slice(0, 2048);
+  const safeDisplayOrder =
+    Number.isFinite(displayOrder) && displayOrder >= 0 ? Math.round(displayOrder) : 0;
 
   const id = existingId || generateDocumentId('prod');
   const path = `products/${id}`;
@@ -711,7 +842,7 @@ export async function saveProductWithAudit(params: {
           throw new Error('Product no longer exists.');
         }
         const existing = snap.data() as Product;
-        const normalizedNewStock = Number(stock.toFixed(3));
+        const normalizedNewStock = Number(safeStock.toFixed(3));
         const shouldUpdateStock = stockEdited && Math.abs(normalizedNewStock - existing.stock) > 0.0001;
         const nextStock = shouldUpdateStock ? normalizedNewStock : existing.stock;
 
@@ -721,15 +852,18 @@ export async function saveProductWithAudit(params: {
 
         tx.update(prodRef, {
           name: cleanName,
-          description: description.trim().slice(0, 1000),
-          categoryId,
-          categoryName: categoryName.trim().slice(0, 60),
-          sellingPrice: Number(sellingPrice.toFixed(2)),
-          purchaseCost: Number(purchaseCost.toFixed(2)),
+          description: cleanDescription,
+          barcode: cleanBarcode,
+          otherDetails: cleanOtherDetails,
+          categoryId: resolvedCategoryId,
+          categoryName: resolvedCategoryName,
+          sellingPrice: effectiveSellingPrice,
+          purchaseCost: Number(safeCost.toFixed(2)),
           stock: nextStock,
-          lowStockThreshold: Number(lowStockThreshold.toFixed(3)),
-          unit,
-          imageUrl: imageUrl.trim(),
+          lowStockThreshold: Number(safeLowStock.toFixed(3)),
+          unit: safeUnit,
+          unitPrices: cleanedUnitPrices,
+          imageUrl: cleanImageUrl,
           isPublished,
           isArchived,
           isFeatured: Boolean(isFeatured),
@@ -747,7 +881,7 @@ export async function saveProductWithAudit(params: {
             id: txId,
             productId: id,
             productName: cleanName,
-            unit,
+            unit: safeUnit,
             previousStock: prev,
             addedQuantity: added,
             reducedQuantity: reduced,
@@ -764,19 +898,19 @@ export async function saveProductWithAudit(params: {
               id: notifId,
               type: 'out_of_stock',
               title: `Out of Stock: ${cleanName}`,
-              message: `${cleanName} stock is now 0 ${unit} (Stock Correction).`,
+              message: `${cleanName} stock is now 0 ${safeUnit} (Stock Correction).`,
               productId: id,
               isRead: false,
               recipientRole: 'admin',
               createdAt: serverTimestamp(),
             });
-          } else if (nextStock > 0 && nextStock <= lowStockThreshold && prev > lowStockThreshold) {
+          } else if (nextStock > 0 && nextStock <= safeLowStock && prev > safeLowStock) {
             const notifId = generateDocumentId('ntf');
             tx.set(doc(db, 'notifications', notifId), {
               id: notifId,
               type: 'low_stock',
               title: `Low Stock Alert: ${cleanName}`,
-              message: `${cleanName} has only ${nextStock} ${unit} left.`,
+              message: `${cleanName} has only ${nextStock} ${safeUnit} left.`,
               productId: id,
               isRead: false,
               recipientRole: 'admin',
@@ -785,19 +919,22 @@ export async function saveProductWithAudit(params: {
           }
         }
       } else {
-        const initialStock = Number(stock.toFixed(3));
+        const initialStock = Number(safeStock.toFixed(3));
         tx.set(prodRef, {
           id,
           name: cleanName,
-          description: description.trim().slice(0, 1000),
-          categoryId,
-          categoryName: categoryName.trim().slice(0, 60),
-          sellingPrice: Number(sellingPrice.toFixed(2)),
-          purchaseCost: Number(purchaseCost.toFixed(2)),
+          description: cleanDescription,
+          barcode: cleanBarcode,
+          otherDetails: cleanOtherDetails,
+          categoryId: resolvedCategoryId,
+          categoryName: resolvedCategoryName,
+          sellingPrice: effectiveSellingPrice,
+          purchaseCost: Number(safeCost.toFixed(2)),
           stock: initialStock,
-          lowStockThreshold: Number(lowStockThreshold.toFixed(3)),
-          unit,
-          imageUrl: imageUrl.trim(),
+          lowStockThreshold: Number(safeLowStock.toFixed(3)),
+          unit: safeUnit,
+          unitPrices: cleanedUnitPrices,
+          imageUrl: cleanImageUrl,
           isPublished,
           isArchived: false,
           isFeatured: Boolean(isFeatured),
@@ -812,7 +949,7 @@ export async function saveProductWithAudit(params: {
             id: txId,
             productId: id,
             productName: cleanName,
-            unit,
+            unit: safeUnit,
             previousStock: 0,
             addedQuantity: initialStock,
             reducedQuantity: 0,
@@ -826,9 +963,15 @@ export async function saveProductWithAudit(params: {
       }
     });
 
+    // Verify with Firestore server that the product document actually exists
+    const serverSnap = await getDocFromServer(doc(db, 'products', id));
+    if (!serverSnap.exists()) {
+      throw new Error('Firestore did not confirm the saved product document. Please retry.');
+    }
+
     if (
       previousImageUrl &&
-      previousImageUrl !== imageUrl.trim() &&
+      previousImageUrl !== cleanImageUrl &&
       isFirebaseStorageUrl(previousImageUrl)
     ) {
       const stillReferenced = allProducts?.some(
@@ -839,21 +982,46 @@ export async function saveProductWithAudit(params: {
       }
     }
 
+    const auditActor: ActorAuditInfo = actor || { uid: actorId, name: 'Team / Owner', roleLabel: 'Panel' };
+    void recordAuditLog({
+      actor: auditActor,
+      action: existingId ? 'PRODUCT_UPDATED' : 'PRODUCT_CREATED',
+      summary: `${existingId ? 'Updated' : 'Added'} product "${cleanName}" (₹${effectiveSellingPrice.toFixed(2)}/${safeUnit})`,
+      targetId: id,
+      targetName: cleanName,
+    });
+    void touchMemberLastActive(auditActor.uid);
+
     return id;
   } catch (error) {
     if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
-      throw error;
+      throw new Error(formatReadableFirebaseError(error));
     }
     handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, path);
   }
 }
 
-export async function setProductAvailability(productId: string, isPublished: boolean): Promise<void> {
+export async function setProductAvailability(
+  productId: string,
+  isPublished: boolean,
+  actor?: ActorAuditInfo,
+  productName?: string
+): Promise<void> {
   try {
     await updateDoc(doc(db, 'products', productId), {
       isPublished,
       updatedAt: serverTimestamp(),
     });
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: 'PRODUCT_VISIBILITY_CHANGED',
+        summary: `${isPublished ? 'Published' : 'Hid'} product "${productName || productId}"`,
+        targetId: productId,
+        targetName: productName,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `products/${productId}`);
   }
@@ -862,7 +1030,9 @@ export async function setProductAvailability(productId: string, isPublished: boo
 export async function archiveOrRestoreProduct(
   productId: string,
   archive: boolean,
-  restoreAsAvailable = true
+  restoreAsAvailable = true,
+  actor?: ActorAuditInfo,
+  productName?: string
 ): Promise<void> {
   try {
     await updateDoc(doc(db, 'products', productId), {
@@ -870,27 +1040,246 @@ export async function archiveOrRestoreProduct(
       isPublished: archive ? false : restoreAsAvailable,
       updatedAt: serverTimestamp(),
     });
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: archive ? 'PRODUCT_ARCHIVED' : 'PRODUCT_RESTORED',
+        summary: `${archive ? 'Archived' : 'Restored'} product "${productName || productId}"`,
+        targetId: productId,
+        targetName: productName,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `products/${productId}`);
   }
 }
 
+function isStorageImageReferencedElsewhere(
+  url: string,
+  excludedProductIds: string[],
+  allProducts?: Product[],
+  shopSettings?: ShopSettings
+): boolean {
+  const excluded = new Set(excludedProductIds);
+  if (allProducts?.some((p) => !excluded.has(p.id) && p.imageUrl === url)) {
+    return true;
+  }
+  if (shopSettings) {
+    if (
+      shopSettings.logoUrl === url ||
+      shopSettings.profilePhotoUrl === url ||
+      shopSettings.bannerImages?.includes(url)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function verifyProductSafeToDelete(
+  productId: string,
+  orders?: Order[],
+  offlineSales?: OfflineSale[]
+): Promise<void> {
+  if (orders?.some((o) => o.items.some((item) => item.productId === productId))) {
+    throw new Error(
+      'This product is linked to customer order history and cannot be permanently deleted. Archive it instead to preserve order records.'
+    );
+  }
+  if (offlineSales?.some((s) => s.items.some((item) => item.productId === productId))) {
+    throw new Error(
+      'This product is linked to POS sales history and cannot be permanently deleted. Archive it instead to preserve invoices and reports.'
+    );
+  }
+
+  try {
+    const txSnap = await getDocs(
+      query(
+        collection(db, 'inventoryTransactions'),
+        where('productId', '==', productId),
+        limit(50)
+      )
+    );
+    const hasSalesTx = txSnap.docs.some((d) => {
+      const reason = d.data()?.reason;
+      return reason === 'Online Order' || reason === 'Offline Sale';
+    });
+    if (hasSalesTx) {
+      throw new Error(
+        'Order or POS sale transactions exist for this product. Please archive it instead so historical records stay intact.'
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('archive it instead')) {
+      throw err;
+    }
+  }
+}
+
 export async function permanentlyDeleteProduct(
   product: Product,
-  allProducts?: Product[]
+  allProducts?: Product[],
+  actor?: ActorAuditInfo,
+  options?: {
+    orders?: Order[];
+    offlineSales?: OfflineSale[];
+    shopSettings?: ShopSettings;
+  }
 ): Promise<void> {
+  await verifyProductSafeToDelete(product.id, options?.orders, options?.offlineSales);
+
   try {
     await deleteDoc(doc(db, 'products', product.id));
-    if (product.imageUrl && isFirebaseStorageUrl(product.imageUrl)) {
-      const stillReferenced = allProducts?.some(
-        (p) => p.id !== product.id && p.imageUrl === product.imageUrl
-      );
-      if (!stillReferenced) {
-        await deleteStorageImageByUrl(product.imageUrl);
-      }
+    if (
+      product.imageUrl &&
+      isFirebaseStorageUrl(product.imageUrl) &&
+      !isStorageImageReferencedElsewhere(
+        product.imageUrl,
+        [product.id],
+        allProducts,
+        options?.shopSettings
+      )
+    ) {
+      await deleteStorageImageByUrl(product.imageUrl);
+    }
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: 'PRODUCT_DELETED',
+        summary: `Permanently deleted product "${product.name}"`,
+        targetId: product.id,
+        targetName: product.name,
+      });
+      void touchMemberLastActive(actor.uid);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `products/${product.id}`);
+  }
+}
+
+export async function batchSetProductsAvailability(
+  targetProducts: Product[],
+  isPublished: boolean,
+  actor?: ActorAuditInfo
+): Promise<number> {
+  if (targetProducts.length === 0) return 0;
+  try {
+    const batch = writeBatch(db);
+    for (const p of targetProducts) {
+      batch.update(doc(db, 'products', p.id), {
+        isPublished,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: isPublished ? 'PRODUCTS_BATCH_PUBLISHED' : 'PRODUCTS_BATCH_HIDDEN',
+        summary: `${isPublished ? 'Published' : 'Hid'} ${targetProducts.length} product(s): ${targetProducts
+          .map((p) => p.name)
+          .slice(0, 4)
+          .join(', ')}${targetProducts.length > 4 ? '...' : ''}`,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
+    return targetProducts.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'products');
+  }
+}
+
+export async function batchArchiveOrRestoreProducts(
+  targetProducts: Product[],
+  archive: boolean,
+  restoreAsAvailable = true,
+  actor?: ActorAuditInfo
+): Promise<number> {
+  if (targetProducts.length === 0) return 0;
+  try {
+    const batch = writeBatch(db);
+    for (const p of targetProducts) {
+      batch.update(doc(db, 'products', p.id), {
+        isArchived: archive,
+        isPublished: archive ? false : restoreAsAvailable,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: archive ? 'PRODUCTS_BATCH_ARCHIVED' : 'PRODUCTS_BATCH_RESTORED',
+        summary: `${archive ? 'Archived' : 'Restored'} ${targetProducts.length} product(s): ${targetProducts
+          .map((p) => p.name)
+          .slice(0, 4)
+          .join(', ')}${targetProducts.length > 4 ? '...' : ''}`,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
+    return targetProducts.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'products');
+  }
+}
+
+export async function batchPermanentlyDeleteProducts(
+  targetProducts: Product[],
+  options: {
+    allProducts: Product[];
+    orders?: Order[];
+    offlineSales?: OfflineSale[];
+    shopSettings?: ShopSettings;
+    actor?: ActorAuditInfo;
+  }
+): Promise<number> {
+  if (targetProducts.length === 0) return 0;
+
+  for (const prod of targetProducts) {
+    await verifyProductSafeToDelete(prod.id, options.orders, options.offlineSales);
+  }
+
+  const deletedIds = targetProducts.map((p) => p.id);
+  try {
+    const batch = writeBatch(db);
+    for (const prod of targetProducts) {
+      batch.delete(doc(db, 'products', prod.id));
+    }
+    await batch.commit();
+
+    const deletedUrls = new Set<string>();
+    for (const prod of targetProducts) {
+      if (
+        prod.imageUrl &&
+        !deletedUrls.has(prod.imageUrl) &&
+        isFirebaseStorageUrl(prod.imageUrl) &&
+        !isStorageImageReferencedElsewhere(
+          prod.imageUrl,
+          deletedIds,
+          options.allProducts,
+          options.shopSettings
+        )
+      ) {
+        deletedUrls.add(prod.imageUrl);
+        await deleteStorageImageByUrl(prod.imageUrl);
+      }
+    }
+
+    if (options.actor) {
+      void recordAuditLog({
+        actor: options.actor,
+        action: 'PRODUCTS_BATCH_DELETED',
+        summary: `Permanently deleted ${targetProducts.length} unused product(s): ${targetProducts
+          .map((p) => p.name)
+          .slice(0, 4)
+          .join(', ')}${targetProducts.length > 4 ? '...' : ''}`,
+      });
+      void touchMemberLastActive(options.actor.uid);
+    }
+    return targetProducts.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, 'products');
   }
 }
 
@@ -930,7 +1319,9 @@ export async function deleteProductDoc(productId: string): Promise<void> {
 
 export async function updateProductCatalogMeta(
   productId: string,
-  updates: { isPublished?: boolean; isFeatured?: boolean; displayOrder?: number }
+  updates: { isPublished?: boolean; isFeatured?: boolean; displayOrder?: number },
+  actor?: ActorAuditInfo,
+  productName?: string
 ): Promise<void> {
   try {
     const cleanUpdates: Record<string, unknown> = {
@@ -942,17 +1333,34 @@ export async function updateProductCatalogMeta(
       cleanUpdates.displayOrder = Math.max(0, Math.round(updates.displayOrder));
     }
     await updateDoc(doc(db, 'products', productId), cleanUpdates);
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: 'PRODUCT_CATALOG_UPDATED',
+        summary: `Updated display metadata for "${productName || productId}"`,
+        targetId: productId,
+        targetName: productName,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `products/${productId}`);
   }
 }
 
-export async function saveCategory(name: string, description: string, sortOrder: number, existingId?: string): Promise<void> {
+export async function saveCategory(
+  name: string,
+  description: string,
+  sortOrder: number,
+  existingId?: string,
+  actor?: ActorAuditInfo
+): Promise<void> {
   const id = existingId || generateDocumentId('cat');
+  const cleanName = name.trim().slice(0, 60);
   try {
     if (existingId) {
       await updateDoc(doc(db, 'categories', id), {
-        name: name.trim().slice(0, 60),
+        name: cleanName,
         description: description.trim().slice(0, 240),
         sortOrder,
         updatedAt: serverTimestamp(),
@@ -960,12 +1368,22 @@ export async function saveCategory(name: string, description: string, sortOrder:
     } else {
       await setDoc(doc(db, 'categories', id), {
         id,
-        name: name.trim().slice(0, 60),
+        name: cleanName,
         description: description.trim().slice(0, 240),
         sortOrder,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+    }
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: existingId ? 'CATEGORY_UPDATED' : 'CATEGORY_CREATED',
+        summary: `${existingId ? 'Updated' : 'Created'} category "${cleanName}"`,
+        targetId: id,
+        targetName: cleanName,
+      });
+      void touchMemberLastActive(actor.uid);
     }
   } catch (error) {
     handleFirestoreError(error, existingId ? OperationType.UPDATE : OperationType.CREATE, `categories/${id}`);
@@ -976,7 +1394,8 @@ export async function updateCategoryAndSyncProducts(
   category: Category,
   newName: string,
   newDescription: string,
-  products: Product[]
+  products: Product[],
+  actor?: ActorAuditInfo
 ): Promise<void> {
   const cleanName = newName.trim().slice(0, 60);
   if (!cleanName) throw new Error('Category name is required.');
@@ -999,12 +1418,25 @@ export async function updateCategoryAndSyncProducts(
 
   try {
     await batch.commit();
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: 'CATEGORY_UPDATED',
+        summary: `Updated category "${category.name}" -> "${cleanName}"`,
+        targetId: category.id,
+        targetName: cleanName,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `categories/${category.id}`);
   }
 }
 
-export async function reorderCategoriesBatch(orderedCategories: Category[]): Promise<void> {
+export async function reorderCategoriesBatch(
+  orderedCategories: Category[],
+  actor?: ActorAuditInfo
+): Promise<void> {
   const batch = writeBatch(db);
   orderedCategories.forEach((cat, idx) => {
     batch.update(doc(db, 'categories', cat.id), {
@@ -1014,14 +1446,36 @@ export async function reorderCategoriesBatch(orderedCategories: Category[]): Pro
   });
   try {
     await batch.commit();
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: 'CATEGORIES_REORDERED',
+        summary: `Reordered ${orderedCategories.length} store categories`,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, 'categories');
   }
 }
 
-export async function deleteCategoryDoc(categoryId: string): Promise<void> {
+export async function deleteCategoryDoc(
+  categoryId: string,
+  actor?: ActorAuditInfo,
+  categoryName?: string
+): Promise<void> {
   try {
     await deleteDoc(doc(db, 'categories', categoryId));
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: 'CATEGORY_DELETED',
+        summary: `Deleted category "${categoryName || categoryId}"`,
+        targetId: categoryId,
+        targetName: categoryName,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `categories/${categoryId}`);
   }
@@ -1035,10 +1489,12 @@ export async function saveExpense(params: {
   expenseDate: string;
   note: string;
   actorId: string;
+  actor?: ActorAuditInfo;
 }): Promise<void> {
-  const { existing, category, title, amount, expenseDate, note, actorId } = params;
+  const { existing, category, title, amount, expenseDate, note, actorId, actor } = params;
   const nowIso = new Date().toISOString();
   try {
+    let targetId = existing?.id;
     if (existing) {
       const nextHistory = [
         ...(existing.history || []).slice(-25),
@@ -1061,6 +1517,7 @@ export async function saveExpense(params: {
       });
     } else {
       const id = generateDocumentId('exp');
+      targetId = id;
       await setDoc(doc(db, 'expenses', id), {
         id,
         category,
@@ -1082,12 +1539,22 @@ export async function saveExpense(params: {
         updatedAt: serverTimestamp(),
       });
     }
+
+    const auditActor: ActorAuditInfo = actor || { uid: actorId, name: 'Team / Owner', roleLabel: 'Panel' };
+    void recordAuditLog({
+      actor: auditActor,
+      action: existing ? 'EXPENSE_EDITED' : 'EXPENSE_CREATED',
+      summary: `${existing ? 'Updated' : 'Recorded'} ${category} expense "${title.trim()}" (₹${amount.toFixed(2)})`,
+      targetId,
+      targetName: title.trim().slice(0, 120),
+    });
+    void touchMemberLastActive(auditActor.uid);
   } catch (error) {
     handleFirestoreError(error, existing ? OperationType.UPDATE : OperationType.CREATE, 'expenses');
   }
 }
 
-export async function softDeleteExpense(expense: Expense): Promise<void> {
+export async function softDeleteExpense(expense: Expense, actor?: ActorAuditInfo): Promise<void> {
   const nowIso = new Date().toISOString();
   try {
     await updateDoc(doc(db, 'expenses', expense.id), {
@@ -1103,20 +1570,169 @@ export async function softDeleteExpense(expense: Expense): Promise<void> {
       ],
       updatedAt: serverTimestamp(),
     });
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: 'EXPENSE_DELETED',
+        summary: `Archived/deleted expense "${expense.title}" (₹${expense.amount.toFixed(2)})`,
+        targetId: expense.id,
+        targetName: expense.title,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `expenses/${expense.id}`);
   }
 }
 
-export async function saveShopSettings(settings: Omit<ShopSettings, 'id' | 'updatedAt'>): Promise<void> {
+export async function saveShopSettings(
+  settings: Omit<ShopSettings, 'id' | 'updatedAt'>,
+  actor?: ActorAuditInfo
+): Promise<void> {
   try {
     await setDoc(doc(db, 'shopSettings', 'store'), {
       id: 'store',
       ...settings,
       updatedAt: serverTimestamp(),
     });
+    if (actor) {
+      void recordAuditLog({
+        actor,
+        action: 'SHOP_SETTINGS_UPDATED',
+        summary: `Updated store customization & settings for ${settings.shopName}`,
+        targetId: 'store',
+        targetName: settings.shopName,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'shopSettings/store');
+  }
+}
+
+export interface StorageHealthStatus {
+  available: boolean;
+  statusCode?: number;
+  bucket: string;
+  reason?: string;
+}
+
+async function probeStorageBucket(bucket: string): Promise<number | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(
+      `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o?maxResults=1`,
+      { method: 'GET', signal: controller.signal }
+    );
+    clearTimeout(timer);
+    return res.status;
+  } catch {
+    clearTimeout(timer);
+    return null;
+  }
+}
+
+export async function checkFirebaseStorageAvailability(): Promise<StorageHealthStatus> {
+  const bucket = firebaseDiagnostics.storageBucket || '';
+  if (!bucket) {
+    return {
+      available: false,
+      bucket: '',
+      reason: 'Firebase Storage bucket is missing in firebase-applet-config.json.',
+    };
+  }
+
+  const primaryStatus = await probeStorageBucket(bucket);
+  if (primaryStatus === null) {
+    return { available: true, bucket };
+  }
+  if (primaryStatus !== 404) {
+    return { available: true, statusCode: primaryStatus, bucket };
+  }
+
+  // Probe alternate standard Firebase Storage bucket naming if primary returned 404
+  const projectId = firebaseDiagnostics.projectId;
+  const altBucket =
+    bucket.endsWith('.firebasestorage.app') && projectId
+      ? `${projectId}.appspot.com`
+      : projectId
+        ? `${projectId}.firebasestorage.app`
+        : '';
+
+  if (altBucket && altBucket !== bucket) {
+    const altStatus = await probeStorageBucket(altBucket);
+    if (altStatus !== null && altStatus !== 404) {
+      return { available: true, statusCode: altStatus, bucket: altBucket };
+    }
+  }
+
+  return {
+    available: false,
+    statusCode: 404,
+    bucket,
+    reason:
+      `Firebase Storage bucket "${bucket}" is not initialized yet in Firebase Console (404 Not Found). ` +
+      'Open Firebase Console → Build → Storage → Get Started to enable it, or click "Upload Product Without Photo" to save the product right now.',
+  };
+}
+
+function isSupportedImageFile(file: File): boolean {
+  if (file.type && file.type.startsWith('image/')) return true;
+  return /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(file.name);
+}
+
+async function compressAndNormalizeImageFile(file: File): Promise<File> {
+  if (!isSupportedImageFile(file)) {
+    throw new Error('Please choose a valid image file (JPG, PNG, or WebP).');
+  }
+  if (file.size > 15 * 1024 * 1024) {
+    throw new Error('Selected photo is larger than 15 MB. Please choose a smaller image.');
+  }
+
+  const needsResizeOrCompress =
+    file.size > 900 * 1024 || !file.type || !file.type.startsWith('image/');
+
+  if (
+    !needsResizeOrCompress ||
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined'
+  ) {
+    return file;
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const imageEl = new Image();
+      imageEl.onload = () => resolve(imageEl);
+      imageEl.onerror = () => reject(new Error('Could not decode selected image.'));
+      imageEl.src = objectUrl;
+    });
+
+    const maxDim = 1400;
+    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+    const width = Math.max(1, Math.round((img.width || 800) * scale));
+    const height = Math.max(1, Math.round((img.height || 800) * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.84)
+    );
+    if (!blob) return file;
+
+    const baseName = file.name.replace(/\.[^.]+$/, '') || 'product_photo';
+    return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
+  } catch {
+    return file;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
   }
 }
 
@@ -1125,17 +1741,50 @@ export async function uploadImageToStorage(
   folder: 'products' | 'shop',
   onProgress?: (pct: number) => void
 ): Promise<string> {
-  if (!file.type.startsWith('image/')) {
-    throw new Error('Only image files (JPG, PNG, WebP) are allowed.');
+  const processedFile = await compressAndNormalizeImageFile(file);
+  if (processedFile.size > 5 * 1024 * 1024) {
+    throw new Error('Compressed image is still larger than 5 MB. Please choose a smaller photo.');
   }
-  if (file.size > 5 * 1024 * 1024) {
-    throw new Error('Image must be smaller than 5 MB.');
+
+  const bucketStatus = await checkFirebaseStorageAvailability();
+  if (!bucketStatus.available) {
+    throw new Error(
+      bucketStatus.reason ||
+        'Firebase Storage is not ready yet. You can retry or click "Upload Product Without Photo".'
+    );
   }
-  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const objectRef = ref(storage, `${folder}/${Date.now()}_${safeName}`);
+
+  const targetStorage =
+    bucketStatus.bucket && bucketStatus.bucket !== firebaseDiagnostics.storageBucket
+      ? getStorage(firebaseApp, `gs://${bucketStatus.bucket}`)
+      : storage;
+  const safeName = (processedFile.name || 'photo.jpg').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const objectRef = ref(targetStorage, `${folder}/${Date.now()}_${safeName}`);
+  const contentType =
+    processedFile.type && processedFile.type.startsWith('image/')
+      ? processedFile.type
+      : 'image/jpeg';
 
   return new Promise((resolve, reject) => {
-    const task = uploadBytesResumable(objectRef, file);
+    let settled = false;
+    const task = uploadBytesResumable(objectRef, processedFile, { contentType });
+
+    const stallTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        task.cancel();
+      } catch {
+        // ignore cancel failures
+      }
+      reject(
+        new Error(
+          `Photo upload timed out reaching Firebase Storage bucket (${firebaseDiagnostics.storageBucket}). ` +
+            'Please verify Storage is enabled in Firebase Console (Build → Storage) and storage.rules is deployed, or save the product without a photo.'
+        )
+      );
+    }, 25000);
+
     task.on(
       'state_changed',
       (snap) => {
@@ -1143,16 +1792,53 @@ export async function uploadImageToStorage(
           onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
         }
       },
-      (error) => {
+      async (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(stallTimer);
+        if (error.code === 'storage/unauthorized' || error.code === 'storage/unauthenticated') {
+          reject(
+            new Error(
+              `Firebase Storage denied the photo upload (${error.code}). Make sure you are signed in with a verified account and storage.rules is published.`
+            )
+          );
+          return;
+        }
+        if (error.code === 'storage/bucket-not-found' || error.code === 'storage/project-not-found') {
+          reject(
+            new Error(
+              `Firebase Storage bucket "${firebaseDiagnostics.storageBucket}" was not found. Enable Build → Storage → Get Started in Firebase Console.`
+            )
+          );
+          return;
+        }
+        const recheck = await checkFirebaseStorageAvailability();
+        if (!recheck.available && recheck.reason) {
+          reject(new Error(recheck.reason));
+          return;
+        }
         reject(
           new Error(
-            `Firebase Storage upload failed (${error.code}). Ensure Storage is enabled in Firebase Console and storage.rules is deployed.`
+            `Photo upload failed (${error.code || 'network error'}). Check internet/Firebase Storage status, retry, or save the product without a photo.`
           )
         );
       },
       async () => {
-        const url = await getDownloadURL(task.snapshot.ref);
-        resolve(url);
+        if (settled) return;
+        settled = true;
+        clearTimeout(stallTimer);
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve(url);
+        } catch (err) {
+          reject(
+            new Error(
+              `Photo uploaded, but failed to retrieve image link (${
+                err instanceof Error ? err.message : 'unknown'
+              }). Please retry or save without a photo.`
+            )
+          );
+        }
       }
     );
   });
@@ -1201,7 +1887,7 @@ export async function seedStarterStoreData(actorId: string): Promise<void> {
     {
       id: 'prod_miniket_rice',
       name: 'Daily Bengal Miniket Rice',
-      description: 'Clean, soft-cooking everyday Miniket rice packed fresh at KHAN VARIETY STORE.',
+      description: 'Clean, soft-cooking everyday Miniket rice packed fresh at AAHAN SHOP & SAVE GROCERY.',
       categoryId: 'cat_grains',
       categoryName: 'Rice & Grains',
       sellingPrice: 64,

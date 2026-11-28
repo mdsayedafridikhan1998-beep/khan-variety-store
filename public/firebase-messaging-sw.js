@@ -1,4 +1,4 @@
-// Firebase Cloud Messaging Background Service Worker for KHAN VARIETY STORE
+// Firebase Cloud Messaging Background Service Worker for AAHAN SHOP APP
 importScripts('https://www.gstatic.com/firebasejs/11.0.0/firebase-app-compat.js');
 importScripts('https://www.gstatic.com/firebasejs/11.0.0/firebase-messaging-compat.js');
 
@@ -6,7 +6,7 @@ self.addEventListener('push', (event) => {
   if (!event.data) return;
   try {
     const payload = event.data.json();
-    const title = payload.notification?.title || 'KHAN VARIETY STORE';
+    const title = payload.notification?.title || 'AAHAN SHOP APP';
     const options = {
       body: payload.notification?.body || 'New store activity update.',
       icon: '/pwa-192x192.png',

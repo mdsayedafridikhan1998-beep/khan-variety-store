@@ -1,12 +1,29 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, Download, Minus, Plus, Printer, Search, ShoppingBag, Trash2, X } from 'lucide-react';
-import type { CartItem, OfflineSale, Product, ShopSettings } from '../../types';
+import type {
+  ActorAccessContext,
+  CartItem,
+  OfflineSale,
+  Product,
+  ProductUnitOption,
+  ShopSettings,
+} from '../../types';
 import {
   downloadOfflineReceiptPDF,
   formatCurrency,
   formatDateTime,
 } from '../../lib/format';
+import { hasPerm } from '../../lib/permissions';
+import {
+  computeCartSubtotal,
+  formatReadableFirebaseError,
+  getCartItemKey,
+  getEffectiveProductUnitOptions,
+  getMaxPurchasablePacks,
+  resolveProductUnitSelection,
+} from '../../lib/productUnits';
 import { createOfflineSale } from '../../lib/storeOperations';
+import type { ActorAuditInfo } from '../../lib/teamOperations';
 import { StoreImage } from '../StoreImage';
 
 interface AdminPOSViewProps {
@@ -14,6 +31,7 @@ interface AdminPOSViewProps {
   offlineSales: OfflineSale[];
   shop: ShopSettings;
   actorId: string;
+  access: ActorAccessContext;
 }
 
 export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
@@ -21,8 +39,16 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
   offlineSales,
   shop,
   actorId,
+  access,
 }) => {
+  const actor: ActorAuditInfo = {
+    uid: access.uid,
+    name: access.name,
+    roleLabel: access.roleLabel,
+  };
+  const canCreateSale = hasPerm(access, 'createOfflineSales');
   const [search, setSearch] = useState('');
+  const [selectedUnits, setSelectedUnits] = useState<Record<string, string>>({});
   const [cart, setCart] = useState<CartItem[]>([]);
   const [cashReceived, setCashReceived] = useState('');
   const [customerName, setCustomerName] = useState('');
@@ -34,42 +60,57 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
   const availableProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return products.filter(
-      (p) => !p.isArchived && (!q || p.name.toLowerCase().includes(q) || p.categoryName.toLowerCase().includes(q))
+      (p) =>
+        !p.isArchived &&
+        (!q ||
+          p.name.toLowerCase().includes(q) ||
+          p.categoryName.toLowerCase().includes(q) ||
+          (p.barcode || '').toLowerCase().includes(q))
     );
   }, [products, search]);
 
-  const totalAmount = useMemo(
-    () => Number(cart.reduce((sum, item) => sum + item.product.sellingPrice * item.quantity, 0).toFixed(2)),
-    [cart]
-  );
+  const totalAmount = useMemo(() => computeCartSubtotal(cart), [cart]);
 
   const cashNum = Number(cashReceived) || 0;
   const changeDue = cashNum >= totalAmount ? Number((cashNum - totalAmount).toFixed(2)) : 0;
 
-  const addToPosCart = (product: Product) => {
-    if (product.stock <= 0) return;
+  const getChosenUnit = (product: Product): ProductUnitOption =>
+    resolveProductUnitSelection(product, selectedUnits[product.id]);
+
+  const addToPosCart = (product: Product, unitOverride?: ProductUnitOption) => {
+    const unitOpt = unitOverride || getChosenUnit(product);
+    const maxPacks = getMaxPurchasablePacks(product.stock, unitOpt);
+    if (maxPacks <= 0) return;
+
     setError(null);
+    const key = getCartItemKey(product.id, unitOpt);
     setCart((prev) => {
-      const existing = prev.find((i) => i.product.id === product.id);
+      const existing = prev.find((i) => getCartItemKey(i.product.id, i.selectedUnit) === key);
       if (existing) {
-        if (existing.quantity >= product.stock) return prev;
+        if (existing.quantity >= maxPacks) return prev;
         return prev.map((i) =>
-          i.product.id === product.id ? { ...i, quantity: i.quantity + 1 } : i
+          getCartItemKey(i.product.id, i.selectedUnit) === key
+            ? { ...i, product, selectedUnit: unitOpt, quantity: i.quantity + 1 }
+            : i
         );
       }
-      return [...prev, { product, quantity: 1 }];
+      return [...prev, { product, selectedUnit: unitOpt, quantity: 1 }];
     });
   };
 
-  const updatePosQty = (productId: string, qty: number) => {
+  const updatePosQty = (productId: string, qty: number, unitOptionId?: string) => {
+    const key = getCartItemKey(productId, unitOptionId);
     if (qty <= 0) {
-      setCart((prev) => prev.filter((i) => i.product.id !== productId));
+      setCart((prev) => prev.filter((i) => getCartItemKey(i.product.id, i.selectedUnit) !== key));
       return;
     }
     setCart((prev) =>
-      prev.map((i) =>
-        i.product.id === productId ? { ...i, quantity: Math.min(qty, i.product.stock) } : i
-      )
+      prev.map((i) => {
+        if (getCartItemKey(i.product.id, i.selectedUnit) !== key) return i;
+        const unitOpt = resolveProductUnitSelection(i.product, i.selectedUnit?.id);
+        const maxPacks = Math.max(1, getMaxPurchasablePacks(i.product.stock, unitOpt));
+        return { ...i, selectedUnit: unitOpt, quantity: Math.min(qty, maxPacks) };
+      })
     );
   };
 
@@ -93,6 +134,7 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
         customerName,
         customerMobile,
         actorId,
+        actor,
       });
 
       const completedSale: OfflineSale = {
@@ -100,15 +142,21 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
         saleNumber: res.saleNumber,
         customerName: customerName.trim(),
         customerMobile: customerMobile.trim(),
-        items: cart.map((c) => ({
-          productId: c.product.id,
-          productName: c.product.name,
-          unit: c.product.unit,
-          quantity: c.quantity,
-          sellingPrice: c.product.sellingPrice,
-          purchaseCost: c.product.purchaseCost,
-          lineTotal: Number((c.product.sellingPrice * c.quantity).toFixed(2)),
-        })),
+        items: cart.map((c) => {
+          const unitOpt = resolveProductUnitSelection(c.product, c.selectedUnit?.id);
+          return {
+            productId: c.product.id,
+            productName: c.product.name,
+            unit: unitOpt.unit,
+            unitOptionId: unitOpt.id,
+            unitLabel: unitOpt.label,
+            stockDeduct: unitOpt.stockDeduct,
+            quantity: c.quantity,
+            sellingPrice: unitOpt.sellingPrice,
+            purchaseCost: Number((c.product.purchaseCost * unitOpt.stockDeduct).toFixed(2)),
+            lineTotal: Number((unitOpt.sellingPrice * c.quantity).toFixed(2)),
+          };
+        }),
         totalAmount: res.totalAmount,
         cashReceived: received,
         changeGiven: res.changeGiven,
@@ -123,7 +171,7 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
       setCustomerName('');
       setCustomerMobile('');
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Unable to save offline sale.');
+      setError(formatReadableFirebaseError(err));
     } finally {
       setSaving(false);
     }
@@ -134,7 +182,7 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
       <div>
         <h1 className="text-2xl font-bold text-slate-900">Simple Offline POS</h1>
         <p className="text-sm text-slate-500 mt-0.5">
-          Tap product cards to record counter cash sales, deduct stock automatically, and print receipts
+          Tap product cards and unit packs to record counter cash sales, deduct stock automatically, and print receipts
         </p>
       </div>
 
@@ -147,37 +195,68 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search product by name..."
+              placeholder="Search product by name, category, or barcode..."
               className="w-full rounded-xl border border-slate-200 bg-white pl-10 pr-4 py-2.5 text-sm focus:border-[#0F5132] focus:outline-none min-h-[44px]"
             />
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
             {availableProducts.map((p) => {
-              const out = p.stock <= 0;
+              const unitOptions = getEffectiveProductUnitOptions(p);
+              const chosen = getChosenUnit(p);
+              const maxPacks = getMaxPurchasablePacks(p.stock, chosen);
+              const out = maxPacks <= 0;
+
               return (
-                <button
+                <div
                   key={p.id}
-                  type="button"
-                  disabled={out}
-                  onClick={() => addToPosCart(p)}
-                  className="rounded-xl border border-slate-200 bg-white p-3 text-left hover:border-[#0F5132] disabled:opacity-50 transition-colors flex flex-col justify-between gap-2"
+                  className={`rounded-xl border border-slate-200 bg-white p-3 flex flex-col justify-between gap-2 ${
+                    out ? 'opacity-60' : 'hover:border-[#0F5132]'
+                  }`}
                 >
-                  <div className="aspect-[4/3] w-full rounded-lg overflow-hidden bg-slate-100">
-                    <StoreImage src={p.imageUrl} alt={p.name} className="w-full h-full object-cover" />
-                  </div>
-                  <div>
-                    <p className="text-xs font-semibold text-slate-900 line-clamp-2">{p.name}</p>
-                    <div className="mt-1 flex items-center justify-between text-xs">
-                      <span className="font-mono font-bold text-[#0F5132] tabular-nums">
-                        {formatCurrency(p.sellingPrice)}
-                      </span>
-                      <span className={`text-[11px] font-mono tabular-nums ${out ? 'text-red-600' : 'text-slate-500'}`}>
-                        {p.stock} {p.unit}
-                      </span>
+                  <button
+                    type="button"
+                    disabled={out}
+                    onClick={() => addToPosCart(p, chosen)}
+                    className="text-left flex flex-col gap-2 disabled:cursor-not-allowed"
+                  >
+                    <div className="aspect-[4/3] w-full rounded-lg overflow-hidden bg-slate-100">
+                      <StoreImage src={p.imageUrl} alt={p.name} className="w-full h-full object-cover" />
                     </div>
-                  </div>
-                </button>
+                    <div>
+                      <p className="text-xs font-semibold text-slate-900 line-clamp-2">{p.name}</p>
+                      <div className="mt-1 flex items-center justify-between text-xs">
+                        <span className="font-mono font-bold text-[#0F5132] tabular-nums">
+                          {formatCurrency(chosen.sellingPrice)}
+                        </span>
+                        <span className={`text-[11px] font-mono tabular-nums ${out ? 'text-red-600' : 'text-slate-500'}`}>
+                          {p.stock} {p.unit}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+
+                  {unitOptions.length > 1 && (
+                    <div className="flex flex-wrap gap-1 pt-1 border-t border-slate-100">
+                      {unitOptions.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            setSelectedUnits((prev) => ({ ...prev, [p.id]: opt.id }))
+                          }
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                            chosen.id === opt.id
+                              ? 'border-[#0F5132] bg-emerald-50 text-[#0F5132]'
+                              : 'border-slate-200 text-slate-600 hover:bg-slate-50'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -211,49 +290,54 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
             </p>
           ) : (
             <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
-              {cart.map(({ product, quantity }) => (
-                <div key={product.id} className="py-2.5 flex items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-semibold text-slate-900 truncate">{product.name}</p>
-                    <p className="text-[11px] text-slate-500 font-mono tabular-nums">
-                      {formatCurrency(product.sellingPrice)} / {product.unit}
-                    </p>
+              {cart.map(({ product, selectedUnit, quantity }) => {
+                const unitOpt = resolveProductUnitSelection(product, selectedUnit?.id);
+                const maxPacks = Math.max(1, getMaxPurchasablePacks(product.stock, unitOpt));
+                const key = getCartItemKey(product.id, unitOpt);
+                return (
+                  <div key={key} className="py-2.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-semibold text-slate-900 truncate">{product.name}</p>
+                      <p className="text-[11px] text-slate-500 font-mono tabular-nums">
+                        {formatCurrency(unitOpt.sellingPrice)} · {unitOpt.label}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => updatePosQty(product.id, quantity - 1, unitOpt.id)}
+                        className="w-7 h-7 rounded border border-slate-200 flex items-center justify-center hover:bg-slate-50"
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <input
+                        type="number"
+                        step="1"
+                        min="1"
+                        max={maxPacks}
+                        value={quantity}
+                        onChange={(e) => updatePosQty(product.id, Number(e.target.value), unitOpt.id)}
+                        className="w-12 text-center text-xs font-mono font-semibold border border-slate-200 rounded py-1 tabular-nums"
+                      />
+                      <button
+                        type="button"
+                        disabled={quantity >= maxPacks}
+                        onClick={() => updatePosQty(product.id, quantity + 1, unitOpt.id)}
+                        className="w-7 h-7 rounded border border-slate-200 flex items-center justify-center hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updatePosQty(product.id, 0, unitOpt.id)}
+                        className="p-1 text-slate-400 hover:text-red-600"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => updatePosQty(product.id, quantity - 1)}
-                      className="w-7 h-7 rounded border border-slate-200 flex items-center justify-center hover:bg-slate-50"
-                    >
-                      <Minus className="w-3 h-3" />
-                    </button>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0.1"
-                      max={product.stock}
-                      value={quantity}
-                      onChange={(e) => updatePosQty(product.id, Number(e.target.value))}
-                      className="w-12 text-center text-xs font-mono font-semibold border border-slate-200 rounded py-1 tabular-nums"
-                    />
-                    <button
-                      type="button"
-                      disabled={quantity >= product.stock}
-                      onClick={() => updatePosQty(product.id, quantity + 1)}
-                      className="w-7 h-7 rounded border border-slate-200 flex items-center justify-center hover:bg-slate-50 disabled:opacity-40"
-                    >
-                      <Plus className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => updatePosQty(product.id, 0)}
-                      className="p-1 text-slate-400 hover:text-red-600"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -306,7 +390,7 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
 
             <button
               type="button"
-              disabled={saving || cart.length === 0}
+              disabled={!canCreateSale || saving || cart.length === 0}
               onClick={handleCompleteSale}
               className="w-full rounded-lg bg-[#0F5132] py-3 text-sm font-semibold text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px]"
             >
@@ -402,7 +486,7 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
                 {receiptSale.items.map((item, idx) => (
                   <div key={idx} className="flex justify-between gap-2">
                     <span className="truncate">
-                      {item.productName} × {item.quantity} {item.unit}
+                      {item.productName} × {item.quantity} ({item.unitLabel || item.unit})
                     </span>
                     <span className="tabular-nums shrink-0">{formatCurrency(item.lineTotal)}</span>
                   </div>

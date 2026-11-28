@@ -44,19 +44,22 @@
     },
     "Product": {
       "title": "Product",
-      "description": "Store inventory product with pricing, stock unit, and visibility.",
+      "description": "Store inventory product with pricing, unit options, stock unit, and visibility.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 1, "maxLength": 120 },
         "description": { "type": "string", "maxLength": 1000 },
+        "barcode": { "type": "string", "maxLength": 80 },
+        "otherDetails": { "type": "string", "maxLength": 500 },
         "categoryId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "categoryName": { "type": "string", "minLength": 1, "maxLength": 60 },
         "sellingPrice": { "type": "number" },
         "purchaseCost": { "type": "number" },
         "stock": { "type": "number" },
         "lowStockThreshold": { "type": "number" },
-        "unit": { "type": "string", "enum": ["Piece", "KG", "Gram", "Litre", "Packet", "Box", "Dozen"] },
+        "unit": { "type": "string", "enum": ["Piece", "KG", "Gram", "ML", "Litre", "Packet", "Box", "Dozen"] },
+        "unitPrices": { "type": "array" },
         "imageUrl": { "type": "string", "maxLength": 2048 },
         "isPublished": { "type": "boolean" },
         "isArchived": { "type": "boolean" },
@@ -196,6 +199,66 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "shopName", "address", "contact", "openingHours", "isOpen", "pickupInstructions", "defaultLowStockThreshold", "updatedAt"]
+    },
+    "TeamInvite": {
+      "title": "TeamInvite",
+      "description": "Email or phone invitation created by Super Admin with granular permissions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 5, "maxLength": 160, "pattern": "^(email|phone):[a-zA-Z0-9_.+\\-@]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "contactType": { "type": "string", "enum": ["email", "phone"] },
+        "email": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "roleType": { "type": "string", "enum": ["Manager", "Staff", "Custom"] },
+        "customRoleLabel": { "type": "string", "maxLength": 40 },
+        "permissions": { "type": "object" },
+        "status": { "type": "string", "enum": ["Pending", "Accepted", "Disabled"] },
+        "acceptedUid": { "type": "string", "maxLength": 128 },
+        "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "acceptedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "fullName", "contactType", "roleType", "permissions", "status", "invitedBy", "createdAt", "updatedAt"]
+    },
+    "TeamMember": {
+      "title": "TeamMember",
+      "description": "Activated team member access document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "inviteId": { "type": "string", "minLength": 5, "maxLength": 160, "pattern": "^(email|phone):[a-zA-Z0-9_.+\\-@]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "roleType": { "type": "string", "enum": ["Manager", "Staff", "Custom"] },
+        "customRoleLabel": { "type": "string", "maxLength": 40 },
+        "permissions": { "type": "object" },
+        "isActive": { "type": "boolean" },
+        "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "lastActiveAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "inviteId", "fullName", "roleType", "permissions", "isActive", "invitedBy", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable activity and security audit trail for Owner Panel actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "actorRole": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "targetId": { "type": "string", "maxLength": 160 },
+        "targetName": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "action", "summary", "actorUid", "actorName", "actorRole", "createdAt"]
     }
   },
   "firestore": {
@@ -238,6 +301,18 @@
     "/shopSettings/{settingId}": {
       "schema": { "$ref": "#/entities/ShopSettings" },
       "description": "Shop profile and operational settings."
+    },
+    "/teamInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/TeamInvite" },
+      "description": "Scalable team access invitations keyed by normalized email or phone."
+    },
+    "/teamMembers/{memberId}": {
+      "schema": { "$ref": "#/entities/TeamMember" },
+      "description": "Activated team member permissions and status keyed by Firebase UID."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable audit log of team and store management actions."
     }
   }
 }

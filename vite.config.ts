@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'KHAN VARIETY STORE',
-          short_name: 'Khan Store',
-          description: 'Shop everyday essentials for pickup from KHAN VARIETY STORE and manage store inventory, orders, and offline POS.',
+          name: 'AAHAN SHOP APP',
+          short_name: 'AAHAN SHOP',
+          description: 'AAHAN SHOP APP — Shop everyday essentials for pickup and manage store inventory, orders, and offline POS.',
           theme_color: '#0F5132',
           background_color: '#FAF9F6',
           display: 'standalone',

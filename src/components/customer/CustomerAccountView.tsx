@@ -1,22 +1,28 @@
 import React, { useEffect, useState } from 'react';
 import { signOut } from 'firebase/auth';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
-import { AlertCircle, CheckCircle2, LogOut, ShieldAlert, User as UserIcon } from 'lucide-react';
+import { AlertCircle, CheckCircle2, LogOut, ShieldAlert } from 'lucide-react';
 import { auth, db } from '../../firebase';
 import type { UserProfile } from '../../types';
 import { OperationType, handleFirestoreError } from '../../lib/firestoreError';
+import { APP_NAME } from '../../lib/format';
+import { AppLogo } from '../AppLogo';
 import { PWAInstallButton } from '../PWAInstallButton';
 
 interface CustomerAccountViewProps {
   userProfile: UserProfile | null;
+  shopName: string;
   isAdmin: boolean;
+  roleLabel?: string;
   onRequireAuth: () => void;
   onEnterAdminPanel: () => void;
 }
 
 export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
   userProfile,
+  shopName,
   isAdmin,
+  roleLabel,
   onRequireAuth,
   onEnterAdminPanel,
 }) => {
@@ -64,10 +70,10 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
   if (!userProfile) {
     return (
       <div className="max-w-md mx-auto my-8 rounded-2xl border border-stone-200 bg-white p-8 text-center space-y-4">
-        <UserIcon className="w-10 h-10 text-[#0F5132] mx-auto" />
-        <h2 className="text-lg font-semibold text-stone-900">Customer Account</h2>
+        <AppLogo size="lg" className="mx-auto" />
+        <h2 className="text-lg font-semibold text-stone-900">Welcome to {APP_NAME}</h2>
         <p className="text-sm text-stone-600">
-          Sign in or register with your name and mobile number to manage your profile and place pickup orders.
+          Sign in or register with your name and mobile number to manage your profile and place pickup orders at {shopName}.
         </p>
         <button
           type="button"
@@ -96,7 +102,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
           <div>
             <p className="font-semibold">Account Restricted</p>
             <p className="text-xs mt-0.5">
-              Your account has been restricted by the shop owner. Contact KHAN VARIETY STORE for assistance.
+              Your account has been restricted by the shop owner. Contact {shopName} for assistance.
             </p>
           </div>
         </div>
@@ -162,9 +168,15 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
       {isAdmin && (
         <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-5 flex items-center justify-between gap-4">
           <div>
-            <p className="text-sm font-semibold text-emerald-950">Authorized Shop Owner</p>
+            <p className="text-sm font-semibold text-emerald-950">
+              {roleLabel && roleLabel !== 'Super Admin'
+                ? `Team Panel Access · ${roleLabel}`
+                : 'Authorized Shop Owner'}
+            </p>
             <p className="text-xs text-emerald-800 mt-0.5">
-              Open the Super Admin Dashboard for POS, stock, orders, and reports.
+              {roleLabel && roleLabel !== 'Super Admin'
+                ? `Open ${APP_NAME} Control Panel with your assigned permissions.`
+                : 'Open the Super Admin Dashboard for POS, stock, orders, team access, and reports.'}
             </p>
           </div>
           <button
@@ -172,7 +184,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
             onClick={onEnterAdminPanel}
             className="px-4 py-2.5 rounded-lg bg-[#0F5132] text-white text-xs font-semibold whitespace-nowrap shrink-0 hover:bg-[#0c4228]"
           >
-            Open Owner Panel
+            {roleLabel && roleLabel !== 'Super Admin' ? 'Open Control Panel' : 'Open Owner Panel'}
           </button>
         </div>
       )}

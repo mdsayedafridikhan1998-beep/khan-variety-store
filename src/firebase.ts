@@ -7,11 +7,11 @@ import firebaseConfig from '../firebase-applet-config.json';
 
 export const PRIMARY_ADMIN_EMAIL = 'mdsayedafridikhan1998@gmail.com';
 
-const app = initializeApp(firebaseConfig);
-export const auth = getAuth(app);
+export const firebaseApp = initializeApp(firebaseConfig);
+export const auth = getAuth(firebaseApp);
 export const googleProvider = new GoogleAuthProvider();
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const storage = getStorage(app);
+export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+export const storage = getStorage(firebaseApp);
 
 let messagingInstance: Messaging | null = null;
 export async function getFirebaseMessaging(): Promise<Messaging | null> {
@@ -19,7 +19,7 @@ export async function getFirebaseMessaging(): Promise<Messaging | null> {
   try {
     const supported = await isSupported();
     if (!supported) return null;
-    messagingInstance = getMessaging(app);
+    messagingInstance = getMessaging(firebaseApp);
     return messagingInstance;
   } catch {
     return null;
@@ -32,7 +32,7 @@ export const firebaseDiagnostics = {
   storageBucket: firebaseConfig.storageBucket,
   messagingSenderId: firebaseConfig.messagingSenderId,
   hasRecaptchaSiteKey: Boolean(firebaseConfig.recaptchaSiteKey),
-  hasVapidKey: Boolean(import.meta.env.VITE_FIREBASE_VAPID_KEY),
+  hasVapidKey: Boolean(import.meta.env?.VITE_FIREBASE_VAPID_KEY),
 };
 
 export async function testConnection(): Promise<{ ok: boolean; message?: string }> {
@@ -50,4 +50,4 @@ export async function testConnection(): Promise<{ ok: boolean; message?: string 
 }
 
 void testConnection();
-export default app;
+export default firebaseApp;

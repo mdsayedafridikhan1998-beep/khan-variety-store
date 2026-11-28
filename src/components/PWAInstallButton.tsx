@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Share, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { APP_NAME } from '../lib/format';
 
 export const PWAInstallButton: React.FC<{ variant?: 'compact' | 'full' }> = ({ variant = 'compact' }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
@@ -18,7 +19,7 @@ export const PWAInstallButton: React.FC<{ variant?: 'compact' | 'full' }> = ({ v
         }`}
       >
         <Download className="w-4 h-4" />
-        Install App
+        {variant === 'full' ? `Install ${APP_NAME}` : 'Install App'}
       </button>
     );
   }
@@ -34,14 +35,14 @@ export const PWAInstallButton: React.FC<{ variant?: 'compact' | 'full' }> = ({ v
           }`}
         >
           <Share className="w-3.5 h-3.5" />
-          Install App
+          {variant === 'full' ? `Install ${APP_NAME}` : 'Install App'}
         </button>
 
         {showIOSGuide && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
             <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl border border-stone-200">
               <div className="flex items-center justify-between">
-                <h3 className="text-base font-semibold text-stone-900">Install on iPhone / iPad</h3>
+                <h3 className="text-base font-semibold text-stone-900">Install {APP_NAME}</h3>
                 <button
                   type="button"
                   onClick={() => setShowIOSGuide(false)}
@@ -53,7 +54,7 @@ export const PWAInstallButton: React.FC<{ variant?: 'compact' | 'full' }> = ({ v
               </div>
               <p className="mt-3 text-sm text-stone-600 leading-relaxed">
                 1. Tap the <strong>Share</strong> button in your Safari toolbar.<br />
-                2. Scroll down and tap <strong>Add to Home Screen</strong>.
+                2. Scroll down and tap <strong>Add to Home Screen</strong> to add <strong>{APP_NAME}</strong>.
               </p>
               <button
                 type="button"

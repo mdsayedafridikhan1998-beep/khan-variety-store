@@ -1,20 +1,23 @@
 import React, { useState } from 'react';
-import { doc, serverTimestamp, updateDoc, writeBatch } from 'firebase/firestore';
+import { doc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import { getToken } from 'firebase/messaging';
 import { AlertTriangle, Bell, BellRing, Check, CheckCheck, Info, PackageX, ShoppingBag } from 'lucide-react';
 import { db, firebaseDiagnostics, getFirebaseMessaging } from '../../firebase';
-import type { AppNotification } from '../../types';
+import type { ActorAccessContext, AppNotification } from '../../types';
 import { OperationType, handleFirestoreError } from '../../lib/firestoreError';
 import { formatDateTime } from '../../lib/format';
+import { touchMemberLastActive } from '../../lib/teamOperations';
 
 interface AdminNotificationsViewProps {
   notifications: AppNotification[];
   ownerUid: string;
+  access?: ActorAccessContext;
 }
 
 export const AdminNotificationsView: React.FC<AdminNotificationsViewProps> = ({
   notifications,
   ownerUid,
+  access,
 }) => {
   const [filter, setFilter] = useState<'all' | 'unread'>('all');
   const [fcmStatus, setFcmStatus] = useState<string | null>(null);
@@ -26,6 +29,7 @@ export const AdminNotificationsView: React.FC<AdminNotificationsViewProps> = ({
   const markRead = async (id: string) => {
     try {
       await updateDoc(doc(db, 'notifications', id), { isRead: true });
+      if (access) void touchMemberLastActive(access.uid);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `notifications/${id}`);
     }
@@ -40,6 +44,7 @@ export const AdminNotificationsView: React.FC<AdminNotificationsViewProps> = ({
         batch.update(doc(db, 'notifications', n.id), { isRead: true });
       });
       await batch.commit();
+      if (access) void touchMemberLastActive(access.uid);
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'notifications');
     }
@@ -73,10 +78,14 @@ export const AdminNotificationsView: React.FC<AdminNotificationsViewProps> = ({
       const swReg = await navigator.serviceWorker.register('/firebase-messaging-sw.js');
       const token = await getToken(messaging, { vapidKey, serviceWorkerRegistration: swReg });
       if (token) {
-        await updateDoc(doc(db, 'users', ownerUid), {
-          fcmToken: token,
-          updatedAt: serverTimestamp(),
-        });
+        await setDoc(
+          doc(db, 'users', ownerUid),
+          {
+            fcmToken: token,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
         setFcmStatus('Firebase Cloud Messaging push token registered successfully.');
       }
     } catch (err: unknown) {
