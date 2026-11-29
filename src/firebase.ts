@@ -3,6 +3,7 @@ import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getMessaging, isSupported, type Messaging } from 'firebase/messaging';
 import firebaseConfig from '../firebase-applet-config.json';
+import { isNativeCapacitor } from './lib/capacitorBridge';
 
 export const PRIMARY_ADMIN_EMAIL = 'mdsayedafridikhan1998@gmail.com';
 
@@ -13,6 +14,7 @@ export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 
 let messagingInstance: Messaging | null = null;
 export async function getFirebaseMessaging(): Promise<Messaging | null> {
+  if (isNativeCapacitor()) return null;
   if (messagingInstance) return messagingInstance;
   try {
     const supported = await isSupported();

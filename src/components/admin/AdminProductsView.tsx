@@ -38,6 +38,7 @@ import {
   type StockAdjustmentReason,
 } from '../../types';
 import { STUDIO_PRODUCT_IMAGES, formatCurrency } from '../../lib/format';
+import { registerBackAction } from '../../lib/capacitorBridge';
 import { hasPerm } from '../../lib/permissions';
 import {
   formatReadableFirebaseError,
@@ -225,6 +226,57 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
       }
     };
   }, [pendingPreviewUrl]);
+
+  useEffect(() => {
+    if (
+      !confirmProduct &&
+      !stockModal &&
+      !isCatModalOpen &&
+      !isProductModalOpen &&
+      !viewingProduct &&
+      !removeWorkspaceOpen
+    ) {
+      return;
+    }
+    return registerBackAction(() => {
+      if (confirmProduct) {
+        if (!deletingAction) setConfirmProduct(null);
+        return true;
+      }
+      if (stockModal) {
+        if (!stockSaving) setStockModal(null);
+        return true;
+      }
+      if (isCatModalOpen) {
+        if (!catSaving) setIsCatModalOpen(false);
+        return true;
+      }
+      if (isProductModalOpen) {
+        if (!saving) setIsProductModalOpen(false);
+        return true;
+      }
+      if (viewingProduct) {
+        setViewingProduct(null);
+        return true;
+      }
+      if (removeWorkspaceOpen) {
+        setRemoveWorkspaceOpen(false);
+        return true;
+      }
+      return false;
+    });
+  }, [
+    confirmProduct,
+    deletingAction,
+    stockModal,
+    stockSaving,
+    isCatModalOpen,
+    catSaving,
+    isProductModalOpen,
+    saving,
+    viewingProduct,
+    removeWorkspaceOpen,
+  ]);
 
   const showFeedback = (msg: string, isError = false) => {
     setFeedbackState({ msg, isError });

@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { Download, Share, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { isNativeCapacitor } from '../lib/capacitorBridge';
 import { APP_NAME } from '../lib/format';
 
 export const PWAInstallButton: React.FC<{ variant?: 'compact' | 'full' }> = ({ variant = 'compact' }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  if (isInstalled) return null;
+  if (isInstalled || isNativeCapacitor()) return null;
 
   if (isInstallable) {
     return (

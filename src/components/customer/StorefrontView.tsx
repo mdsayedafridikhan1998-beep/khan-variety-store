@@ -23,6 +23,7 @@ import {
   resolveProductUnitSelection,
 } from '../../lib/productUnits';
 import { StoreImage } from '../StoreImage';
+import { registerBackAction } from '../../lib/capacitorBridge';
 
 interface StorefrontViewProps {
   shop: ShopSettings;
@@ -65,6 +66,14 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
       setDetailProductId(null);
     }
   }, [detailProductId, detailProduct]);
+
+  useEffect(() => {
+    if (!detailProductId) return;
+    return registerBackAction(() => {
+      setDetailProductId(null);
+      return true;
+    });
+  }, [detailProductId]);
 
   const detailSelectedUnit = useMemo(() => {
     if (!detailProduct) return null;

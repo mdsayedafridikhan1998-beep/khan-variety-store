@@ -47,6 +47,7 @@ import {
   normalizePermissions,
 } from './lib/permissions';
 import { checkAndActivatePendingInvite } from './lib/teamOperations';
+import { exitCapacitorApp, setupCapacitorAndroidBackHandler } from './lib/capacitorBridge';
 import { AppLogo } from './components/AppLogo';
 import { AuthModal } from './components/AuthModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -119,6 +120,56 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const checkedInviteUidRef = useRef<string | null>(null);
+  const backStateRef = useRef({
+    cartOpen,
+    authModalOpen,
+    needsProfileCompletion,
+    panelMode,
+    adminTab,
+    customerTab,
+  });
+
+  useEffect(() => {
+    backStateRef.current = {
+      cartOpen,
+      authModalOpen,
+      needsProfileCompletion,
+      panelMode,
+      adminTab,
+      customerTab,
+    };
+  }, [cartOpen, authModalOpen, needsProfileCompletion, panelMode, adminTab, customerTab]);
+
+  useEffect(() => {
+    return setupCapacitorAndroidBackHandler((canGoBack) => {
+      const state = backStateRef.current;
+      if (state.cartOpen) {
+        setCartOpen(false);
+        return;
+      }
+      if (state.authModalOpen && !state.needsProfileCompletion) {
+        setAuthModalOpen(false);
+        return;
+      }
+      if (state.panelMode === 'admin') {
+        if (state.adminTab !== 'dashboard') {
+          setAdminTab('dashboard');
+          return;
+        }
+        setPanelMode('customer');
+        return;
+      }
+      if (state.customerTab !== 'shop') {
+        setCustomerTab('shop');
+        return;
+      }
+      if (canGoBack) {
+        window.history.back();
+        return;
+      }
+      void exitCapacitorApp();
+    });
+  }, []);
 
   const isPrimaryAdmin = Boolean(
     currentUser &&
