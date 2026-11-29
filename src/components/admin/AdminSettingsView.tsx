@@ -30,15 +30,14 @@ import type {
 } from '../../types';
 import { CURRENCY_OPTIONS, STORE_HERO_IMAGE, formatCurrency } from '../../lib/format';
 import { hasPerm } from '../../lib/permissions';
+import { compressImageToFreeDataUrl } from '../../lib/imageCompression';
 import {
   deleteCategoryDoc,
-  deleteStorageImageByUrl,
   reorderCategoriesBatch,
   saveCategory,
   saveShopSettings,
   updateCategoryAndSyncProducts,
   updateProductCatalogMeta,
-  uploadImageToStorage,
 } from '../../lib/storeOperations';
 import type { ActorAuditInfo } from '../../lib/teamOperations';
 import { StoreImage } from '../StoreImage';
@@ -192,26 +191,25 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     setError(null);
     setUploadingField(target);
     try {
-      const url = await uploadImageToStorage(file, 'shop');
+      const compressed = await compressImageToFreeDataUrl(file, { target: 'shop' });
+      const url = compressed.dataUrl;
       if (target === 'logo') setLogoUrl(url);
       else if (target === 'profile') setProfilePhotoUrl(url);
       else if (target === 'banner') {
         setBannerImages((prev) => [...prev.slice(0, 4), url]);
       }
-      showSaved('Photo uploaded to Firebase Storage. Click "Save Customization" to publish.');
+      showSaved(
+        `Photo compressed (${Math.ceil(compressed.binaryBytes / 1024)} KB) for free Firestore storage. Click "Save Customization" to publish.`
+      );
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Image upload failed.');
+      setError(err instanceof Error ? err.message : 'Image compression failed.');
     } finally {
       setUploadingField(null);
     }
   };
 
-  const handleRemoveBanner = async (idx: number) => {
-    const removed = bannerImages[idx];
+  const handleRemoveBanner = (idx: number) => {
     setBannerImages((prev) => prev.filter((_, i) => i !== idx));
-    if (removed && removed !== STORE_HERO_IMAGE) {
-      await deleteStorageImageByUrl(removed);
-    }
   };
 
   const handleMoveBanner = (idx: number, dir: -1 | 1) => {
@@ -1185,13 +1183,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 <p className="text-emerald-800 mt-1">Connected · Security Rules Deployed</p>
               </div>
               <div className="rounded-lg border border-slate-200 p-3">
-                <p className="text-slate-500">Firebase Storage Bucket</p>
+                <p className="text-slate-500">Product &amp; Store Photo Storage</p>
                 <p className="font-mono font-semibold text-slate-900 mt-0.5 break-all">
-                  {firebaseDiagnostics.storageBucket}
+                  Firestore Inline Compressed Data URLs (Free Spark Plan)
                 </p>
-                <p className="text-slate-600 mt-1">
-                  Ensure Storage is initialized in Firebase Console and{' '}
-                  <code className="font-mono">storage.rules</code> is deployed.
+                <p className="text-emerald-800 mt-1">
+                  Auto-compressed (&le;300 KB/product photo) · No Firebase Storage or Blaze billing required.
                 </p>
               </div>
             </div>

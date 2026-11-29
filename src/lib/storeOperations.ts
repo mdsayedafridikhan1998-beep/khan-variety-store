@@ -13,8 +13,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { deleteObject, getDownloadURL, getStorage, ref, uploadBytesResumable } from 'firebase/storage';
-import { db, firebaseApp, firebaseDiagnostics, storage } from '../firebase';
+import { db } from '../firebase';
 import type {
   CartItem,
   Category,
@@ -38,11 +37,23 @@ import {
   generateSaleNumber,
 } from './format';
 import {
+  PRODUCT_DOC_SAFE_LIMIT_BYTES,
+  PRODUCT_IMAGE_MAX_DATA_URL_CHARS,
+  SHOP_ASSET_MAX_DATA_URL_CHARS,
+  SHOP_DOC_SAFE_LIMIT_BYTES,
+  compressImageToFreeDataUrl,
+  isValidImageUrlValue,
+  validateFirestoreDocumentSize,
+  type CompressedImageResult,
+} from './imageCompression';
+import {
   formatReadableFirebaseError,
   resolveProductUnitSelection,
   sanitizeUnitOptions,
 } from './productUnits';
 import { recordAuditLog, touchMemberLastActive, type ActorAuditInfo } from './teamOperations';
+
+export { compressImageToFreeDataUrl, type CompressedImageResult };
 
 export async function placeCustomerOrder(params: {
   customerId: string;
@@ -712,24 +723,7 @@ export async function createOfflineSale(params: {
   }
 }
 
-export function isFirebaseStorageUrl(url?: string): boolean {
-  if (!url) return false;
-  const bucket = firebaseDiagnostics.storageBucket;
-  return (
-    (url.startsWith('https://firebasestorage.googleapis.com/') && (!bucket || url.includes(bucket))) ||
-    (url.startsWith('gs://') && (!bucket || url.includes(bucket)))
-  );
-}
 
-export async function deleteStorageImageByUrl(url?: string): Promise<void> {
-  if (!isFirebaseStorageUrl(url)) return;
-  try {
-    const objectRef = ref(storage, url);
-    await deleteObject(objectRef);
-  } catch {
-    // Ignore missing object or cleanup permission errors so Firestore product operations never fail
-  }
-}
 
 export async function saveProductWithAudit(params: {
   existingId?: string;
@@ -825,12 +819,48 @@ export async function saveProductWithAudit(params: {
   const cleanBarcode = barcode.trim().slice(0, 80);
   const cleanOtherDetails = otherDetails.trim().slice(0, 500);
   const cleanDescription = description.trim().slice(0, 1000);
-  const cleanImageUrl = imageUrl.trim().slice(0, 2048);
+  const cleanImageUrl = imageUrl.trim();
+  if (cleanImageUrl && !isValidImageUrlValue(cleanImageUrl, PRODUCT_IMAGE_MAX_DATA_URL_CHARS)) {
+    throw new Error(
+      'Selected product photo exceeds the safe Firestore image limit (max ~300 KB compressed) or uses an unsupported format. ' +
+        'Please choose a smaller/cropped image or remove the photo.'
+    );
+  }
   const safeDisplayOrder =
     Number.isFinite(displayOrder) && displayOrder >= 0 ? Math.round(displayOrder) : 0;
 
   const id = existingId || generateDocumentId('prod');
   const path = `products/${id}`;
+
+  const docPayloadForSizeCheck: Record<string, unknown> = {
+    id,
+    name: cleanName,
+    description: cleanDescription,
+    barcode: cleanBarcode,
+    otherDetails: cleanOtherDetails,
+    categoryId: resolvedCategoryId,
+    categoryName: resolvedCategoryName,
+    sellingPrice: effectiveSellingPrice,
+    purchaseCost: Number(safeCost.toFixed(2)),
+    stock: Number(safeStock.toFixed(3)),
+    lowStockThreshold: Number(safeLowStock.toFixed(3)),
+    unit: safeUnit,
+    unitPrices: cleanedUnitPrices,
+    imageUrl: cleanImageUrl,
+    isPublished,
+    isArchived: Boolean(isArchived),
+    isFeatured: Boolean(isFeatured),
+    displayOrder: safeDisplayOrder,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+
+  validateFirestoreDocumentSize(
+    docPayloadForSizeCheck,
+    PRODUCT_DOC_SAFE_LIMIT_BYTES,
+    'Product document',
+    path
+  );
 
   try {
     await runTransaction(db, async (tx) => {
@@ -969,18 +999,8 @@ export async function saveProductWithAudit(params: {
       throw new Error('Firestore did not confirm the saved product document. Please retry.');
     }
 
-    if (
-      previousImageUrl &&
-      previousImageUrl !== cleanImageUrl &&
-      isFirebaseStorageUrl(previousImageUrl)
-    ) {
-      const stillReferenced = allProducts?.some(
-        (p) => p.id !== id && p.imageUrl === previousImageUrl
-      );
-      if (!stillReferenced) {
-        await deleteStorageImageByUrl(previousImageUrl);
-      }
-    }
+    void previousImageUrl;
+    void allProducts;
 
     const auditActor: ActorAuditInfo = actor || { uid: actorId, name: 'Team / Owner', roleLabel: 'Panel' };
     void recordAuditLog({
@@ -1055,27 +1075,7 @@ export async function archiveOrRestoreProduct(
   }
 }
 
-function isStorageImageReferencedElsewhere(
-  url: string,
-  excludedProductIds: string[],
-  allProducts?: Product[],
-  shopSettings?: ShopSettings
-): boolean {
-  const excluded = new Set(excludedProductIds);
-  if (allProducts?.some((p) => !excluded.has(p.id) && p.imageUrl === url)) {
-    return true;
-  }
-  if (shopSettings) {
-    if (
-      shopSettings.logoUrl === url ||
-      shopSettings.profilePhotoUrl === url ||
-      shopSettings.bannerImages?.includes(url)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
+
 
 export async function verifyProductSafeToDelete(
   productId: string,
@@ -1131,18 +1131,7 @@ export async function permanentlyDeleteProduct(
 
   try {
     await deleteDoc(doc(db, 'products', product.id));
-    if (
-      product.imageUrl &&
-      isFirebaseStorageUrl(product.imageUrl) &&
-      !isStorageImageReferencedElsewhere(
-        product.imageUrl,
-        [product.id],
-        allProducts,
-        options?.shopSettings
-      )
-    ) {
-      await deleteStorageImageByUrl(product.imageUrl);
-    }
+    void allProducts;
     if (actor) {
       void recordAuditLog({
         actor,
@@ -1247,24 +1236,6 @@ export async function batchPermanentlyDeleteProducts(
       batch.delete(doc(db, 'products', prod.id));
     }
     await batch.commit();
-
-    const deletedUrls = new Set<string>();
-    for (const prod of targetProducts) {
-      if (
-        prod.imageUrl &&
-        !deletedUrls.has(prod.imageUrl) &&
-        isFirebaseStorageUrl(prod.imageUrl) &&
-        !isStorageImageReferencedElsewhere(
-          prod.imageUrl,
-          deletedIds,
-          options.allProducts,
-          options.shopSettings
-        )
-      ) {
-        deletedUrls.add(prod.imageUrl);
-        await deleteStorageImageByUrl(prod.imageUrl);
-      }
-    }
 
     if (options.actor) {
       void recordAuditLog({
@@ -1589,12 +1560,40 @@ export async function saveShopSettings(
   settings: Omit<ShopSettings, 'id' | 'updatedAt'>,
   actor?: ActorAuditInfo
 ): Promise<void> {
+  const cleanLogo = (settings.logoUrl || '').trim();
+  const cleanProfile = (settings.profilePhotoUrl || '').trim();
+  const cleanBanners = (settings.bannerImages || []).slice(0, 5).map((b) => b.trim());
+
+  if (cleanLogo && !isValidImageUrlValue(cleanLogo, SHOP_ASSET_MAX_DATA_URL_CHARS)) {
+    throw new Error('Shop logo image exceeds safe Firestore limit (~110 KB compressed). Please pick a smaller image.');
+  }
+  if (cleanProfile && !isValidImageUrlValue(cleanProfile, SHOP_ASSET_MAX_DATA_URL_CHARS)) {
+    throw new Error('Shop profile photo exceeds safe Firestore limit (~110 KB compressed). Please pick a smaller image.');
+  }
+  for (let i = 0; i < cleanBanners.length; i += 1) {
+    if (cleanBanners[i] && !isValidImageUrlValue(cleanBanners[i], SHOP_ASSET_MAX_DATA_URL_CHARS)) {
+      throw new Error(`Banner #${i + 1} exceeds safe Firestore limit (~110 KB compressed). Please pick a smaller image.`);
+    }
+  }
+
+  const payload = {
+    id: 'store',
+    ...settings,
+    logoUrl: cleanLogo,
+    profilePhotoUrl: cleanProfile,
+    bannerImages: cleanBanners,
+    updatedAt: serverTimestamp(),
+  };
+
+  validateFirestoreDocumentSize(
+    { ...payload, updatedAt: new Date() },
+    SHOP_DOC_SAFE_LIMIT_BYTES,
+    'Shop customization document',
+    'shopSettings/store'
+  );
+
   try {
-    await setDoc(doc(db, 'shopSettings', 'store'), {
-      id: 'store',
-      ...settings,
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(doc(db, 'shopSettings', 'store'), payload);
     if (actor) {
       void recordAuditLog({
         actor,
@@ -1610,239 +1609,7 @@ export async function saveShopSettings(
   }
 }
 
-export interface StorageHealthStatus {
-  available: boolean;
-  statusCode?: number;
-  bucket: string;
-  reason?: string;
-}
 
-async function probeStorageBucket(bucket: string): Promise<number | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
-  try {
-    const res = await fetch(
-      `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o?maxResults=1`,
-      { method: 'GET', signal: controller.signal }
-    );
-    clearTimeout(timer);
-    return res.status;
-  } catch {
-    clearTimeout(timer);
-    return null;
-  }
-}
-
-export async function checkFirebaseStorageAvailability(): Promise<StorageHealthStatus> {
-  const bucket = firebaseDiagnostics.storageBucket || '';
-  if (!bucket) {
-    return {
-      available: false,
-      bucket: '',
-      reason: 'Firebase Storage bucket is missing in firebase-applet-config.json.',
-    };
-  }
-
-  const primaryStatus = await probeStorageBucket(bucket);
-  if (primaryStatus === null) {
-    return { available: true, bucket };
-  }
-  if (primaryStatus !== 404) {
-    return { available: true, statusCode: primaryStatus, bucket };
-  }
-
-  // Probe alternate standard Firebase Storage bucket naming if primary returned 404
-  const projectId = firebaseDiagnostics.projectId;
-  const altBucket =
-    bucket.endsWith('.firebasestorage.app') && projectId
-      ? `${projectId}.appspot.com`
-      : projectId
-        ? `${projectId}.firebasestorage.app`
-        : '';
-
-  if (altBucket && altBucket !== bucket) {
-    const altStatus = await probeStorageBucket(altBucket);
-    if (altStatus !== null && altStatus !== 404) {
-      return { available: true, statusCode: altStatus, bucket: altBucket };
-    }
-  }
-
-  return {
-    available: false,
-    statusCode: 404,
-    bucket,
-    reason:
-      `Firebase Storage bucket "${bucket}" is not initialized yet in Firebase Console (404 Not Found). ` +
-      'Open Firebase Console → Build → Storage → Get Started to enable it, or click "Upload Product Without Photo" to save the product right now.',
-  };
-}
-
-function isSupportedImageFile(file: File): boolean {
-  if (file.type && file.type.startsWith('image/')) return true;
-  return /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(file.name);
-}
-
-async function compressAndNormalizeImageFile(file: File): Promise<File> {
-  if (!isSupportedImageFile(file)) {
-    throw new Error('Please choose a valid image file (JPG, PNG, or WebP).');
-  }
-  if (file.size > 15 * 1024 * 1024) {
-    throw new Error('Selected photo is larger than 15 MB. Please choose a smaller image.');
-  }
-
-  const needsResizeOrCompress =
-    file.size > 900 * 1024 || !file.type || !file.type.startsWith('image/');
-
-  if (
-    !needsResizeOrCompress ||
-    typeof document === 'undefined' ||
-    typeof URL === 'undefined'
-  ) {
-    return file;
-  }
-
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const imageEl = new Image();
-      imageEl.onload = () => resolve(imageEl);
-      imageEl.onerror = () => reject(new Error('Could not decode selected image.'));
-      imageEl.src = objectUrl;
-    });
-
-    const maxDim = 1400;
-    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
-    const width = Math.max(1, Math.round((img.width || 800) * scale));
-    const height = Math.max(1, Math.round((img.height || 800) * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return file;
-    ctx.drawImage(img, 0, 0, width, height);
-
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, 'image/jpeg', 0.84)
-    );
-    if (!blob) return file;
-
-    const baseName = file.name.replace(/\.[^.]+$/, '') || 'product_photo';
-    return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
-  } catch {
-    return file;
-  } finally {
-    URL.revokeObjectURL(objectUrl);
-  }
-}
-
-export async function uploadImageToStorage(
-  file: File,
-  folder: 'products' | 'shop',
-  onProgress?: (pct: number) => void
-): Promise<string> {
-  const processedFile = await compressAndNormalizeImageFile(file);
-  if (processedFile.size > 5 * 1024 * 1024) {
-    throw new Error('Compressed image is still larger than 5 MB. Please choose a smaller photo.');
-  }
-
-  const bucketStatus = await checkFirebaseStorageAvailability();
-  if (!bucketStatus.available) {
-    throw new Error(
-      bucketStatus.reason ||
-        'Firebase Storage is not ready yet. You can retry or click "Upload Product Without Photo".'
-    );
-  }
-
-  const targetStorage =
-    bucketStatus.bucket && bucketStatus.bucket !== firebaseDiagnostics.storageBucket
-      ? getStorage(firebaseApp, `gs://${bucketStatus.bucket}`)
-      : storage;
-  const safeName = (processedFile.name || 'photo.jpg').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const objectRef = ref(targetStorage, `${folder}/${Date.now()}_${safeName}`);
-  const contentType =
-    processedFile.type && processedFile.type.startsWith('image/')
-      ? processedFile.type
-      : 'image/jpeg';
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const task = uploadBytesResumable(objectRef, processedFile, { contentType });
-
-    const stallTimer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        task.cancel();
-      } catch {
-        // ignore cancel failures
-      }
-      reject(
-        new Error(
-          `Photo upload timed out reaching Firebase Storage bucket (${firebaseDiagnostics.storageBucket}). ` +
-            'Please verify Storage is enabled in Firebase Console (Build → Storage) and storage.rules is deployed, or save the product without a photo.'
-        )
-      );
-    }, 25000);
-
-    task.on(
-      'state_changed',
-      (snap) => {
-        if (onProgress && snap.totalBytes > 0) {
-          onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
-        }
-      },
-      async (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(stallTimer);
-        if (error.code === 'storage/unauthorized' || error.code === 'storage/unauthenticated') {
-          reject(
-            new Error(
-              `Firebase Storage denied the photo upload (${error.code}). Make sure you are signed in with a verified account and storage.rules is published.`
-            )
-          );
-          return;
-        }
-        if (error.code === 'storage/bucket-not-found' || error.code === 'storage/project-not-found') {
-          reject(
-            new Error(
-              `Firebase Storage bucket "${firebaseDiagnostics.storageBucket}" was not found. Enable Build → Storage → Get Started in Firebase Console.`
-            )
-          );
-          return;
-        }
-        const recheck = await checkFirebaseStorageAvailability();
-        if (!recheck.available && recheck.reason) {
-          reject(new Error(recheck.reason));
-          return;
-        }
-        reject(
-          new Error(
-            `Photo upload failed (${error.code || 'network error'}). Check internet/Firebase Storage status, retry, or save the product without a photo.`
-          )
-        );
-      },
-      async () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(stallTimer);
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
-          resolve(url);
-        } catch (err) {
-          reject(
-            new Error(
-              `Photo uploaded, but failed to retrieve image link (${
-                err instanceof Error ? err.message : 'unknown'
-              }). Please retry or save without a photo.`
-            )
-          );
-        }
-      }
-    );
-  });
-}
 
 export async function seedStarterStoreData(actorId: string): Promise<void> {
   const batch = writeBatch(db);

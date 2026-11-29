@@ -105,4 +105,12 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenCase[] = [
     expected: 'PERMISSION_DENIED',
     payload: { name: 'Spoofed Item', sellingPrice: 10 },
   },
+  {
+    id: 13,
+    name: 'Product imageUrl injects unsafe data:text/html scheme instead of compressed image',
+    collection: 'products/prod_xss',
+    operation: 'create',
+    expected: 'PERMISSION_DENIED',
+    payload: { name: 'Bad Image', sellingPrice: 20, imageUrl: 'data:text/html;base64,PHNjcmlwdD4=' },
+  },
 ];

@@ -217,6 +217,38 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidImageUrl(url, maxLen) {
+      return url is string &&
+        url.size() <= maxLen &&
+        (
+          url == '' ||
+          url == '/icon.svg' ||
+          (url.size() >= 13 && url[0:12] == '/src/assets/') ||
+          (url.size() >= 9 && url[0:8] == 'https://') ||
+          (
+            url.size() >= 24 &&
+            url[0:11] == 'data:image/' &&
+            (
+              (url.size() >= 27 && url[11:23] == 'jpeg;base64,') ||
+              (url.size() >= 26 && url[11:22] == 'jpg;base64,') ||
+              (url.size() >= 26 && url[11:22] == 'png;base64,') ||
+              (url.size() >= 27 && url[11:23] == 'webp;base64,') ||
+              (url.size() >= 26 && url[11:22] == 'gif;base64,')
+            )
+          )
+        );
+    }
+
+    function isValidBannerList(banners) {
+      return banners is list &&
+        banners.size() <= 5 &&
+        (banners.size() < 1 || isValidImageUrl(banners[0], 160000)) &&
+        (banners.size() < 2 || isValidImageUrl(banners[1], 160000)) &&
+        (banners.size() < 3 || isValidImageUrl(banners[2], 160000)) &&
+        (banners.size() < 4 || isValidImageUrl(banners[3], 160000)) &&
+        (banners.size() < 5 || isValidImageUrl(banners[4], 160000));
+    }
+
     function isValidProduct(data) {
       return data.keys().hasAll(['id', 'name', 'categoryId', 'categoryName', 'sellingPrice', 'purchaseCost', 'stock', 'lowStockThreshold', 'unit', 'isPublished', 'isArchived', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['id', 'name', 'description', 'barcode', 'otherDetails', 'categoryId', 'categoryName', 'sellingPrice', 'purchaseCost', 'stock', 'lowStockThreshold', 'unit', 'unitPrices', 'imageUrl', 'isPublished', 'isArchived', 'isFeatured', 'displayOrder', 'createdAt', 'updatedAt']) &&
@@ -233,7 +265,7 @@ service cloud.firestore {
         data.lowStockThreshold is number && data.lowStockThreshold >= 0 && data.lowStockThreshold <= 100000 &&
         data.unit in ['Piece', 'KG', 'Gram', 'ML', 'Litre', 'Packet', 'Box', 'Dozen'] &&
         (!('unitPrices' in data) || (data.unitPrices is list && data.unitPrices.size() <= 12 && (data.unitPrices.size() == 0 || data.unitPrices[0] is map))) &&
-        (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 2048)) &&
+        (!('imageUrl' in data) || isValidImageUrl(data.imageUrl, 420000)) &&
         data.isPublished is bool &&
         data.isArchived is bool &&
         (!('isFeatured' in data) || data.isFeatured is bool) &&
@@ -345,9 +377,9 @@ service cloud.firestore {
         data.shopName is string && data.shopName.size() >= 1 && data.shopName.size() <= 100 &&
         data.address is string && data.address.size() >= 1 && data.address.size() <= 200 &&
         data.contact is string && data.contact.size() >= 5 && data.contact.size() <= 30 &&
-        (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 2048)) &&
-        (!('profilePhotoUrl' in data) || (data.profilePhotoUrl is string && data.profilePhotoUrl.size() <= 2048)) &&
-        (!('bannerImages' in data) || (data.bannerImages is list && data.bannerImages.size() <= 5 && (data.bannerImages.size() == 0 || (data.bannerImages[0] is string && data.bannerImages[0].size() <= 2048)))) &&
+        (!('logoUrl' in data) || isValidImageUrl(data.logoUrl, 160000)) &&
+        (!('profilePhotoUrl' in data) || isValidImageUrl(data.profilePhotoUrl, 160000)) &&
+        (!('bannerImages' in data) || isValidBannerList(data.bannerImages)) &&
         (!('welcomeMessage' in data) || (data.welcomeMessage is string && data.welcomeMessage.size() <= 300)) &&
         (!('promotionalText' in data) || (data.promotionalText is string && data.promotionalText.size() <= 300)) &&
         data.openingHours is string && data.openingHours.size() >= 1 && data.openingHours.size() <= 120 &&
@@ -526,7 +558,7 @@ service cloud.firestore {
         incoming().id == productId &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        (hasPerm('uploadPhotos') || incoming().get('imageUrl', '') == '' || !incoming().get('imageUrl', '').matches('^https://firebasestorage\\.googleapis\\.com/.*'));
+        (hasPerm('uploadPhotos') || incoming().get('imageUrl', '') == '' || (incoming().get('imageUrl', '').size() >= 13 && incoming().get('imageUrl', '')[0:12] == '/src/assets/'));
       allow update: if isValidId(productId) && isValidProduct(incoming()) && incoming().id == existing().id && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (
         (
           hasPerm('editProducts') &&

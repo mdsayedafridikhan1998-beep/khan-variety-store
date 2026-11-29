@@ -45,11 +45,15 @@ import {
   suggestStockDeduction,
 } from '../../lib/productUnits';
 import {
+  MAX_IMAGE_INPUT_FILE_BYTES,
+  compressImageToFreeDataUrl,
+  isSupportedImageFile,
+} from '../../lib/imageCompression';
+import {
   adjustProductStock,
   archiveOrRestoreProduct,
   batchArchiveOrRestoreProducts,
   batchSetProductsAvailability,
-  checkFirebaseStorageAvailability,
   deleteCategoryDoc,
   permanentlyDeleteProduct,
   saveCategory,
@@ -57,8 +61,6 @@ import {
   setProductAvailability,
   updateCategoryAndSyncProducts,
   updateProductCatalogMeta,
-  uploadImageToStorage,
-  type StorageHealthStatus,
 } from '../../lib/storeOperations';
 import type { ActorAuditInfo } from '../../lib/teamOperations';
 import type { ProductsQuickMode } from './AdminDashboardView';
@@ -157,7 +159,6 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   // Add / Edit Product Modal State
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
-  const [storageStatus, setStorageStatus] = useState<StorageHealthStatus | null>(null);
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -174,6 +175,13 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   const [imageUrl, setImageUrl] = useState('');
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [pendingPreviewUrl, setPendingPreviewUrl] = useState<string | null>(null);
+  const [pendingCompressedDataUrl, setPendingCompressedDataUrl] = useState<string | null>(null);
+  const [pendingCompressedMeta, setPendingCompressedMeta] = useState<{
+    binaryBytes: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [compressingPhoto, setCompressingPhoto] = useState(false);
   const [photoUploadError, setPhotoUploadError] = useState<string | null>(null);
   const [isPublished, setIsPublished] = useState(true);
   const [isFeatured, setIsFeatured] = useState(false);
@@ -217,17 +225,6 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
       }
     };
   }, [pendingPreviewUrl]);
-
-  useEffect(() => {
-    if (!isProductModalOpen) return;
-    let active = true;
-    void checkFirebaseStorageAvailability().then((status) => {
-      if (active) setStorageStatus(status);
-    });
-    return () => {
-      active = false;
-    };
-  }, [isProductModalOpen]);
 
   const showFeedback = (msg: string, isError = false) => {
     setFeedbackState({ msg, isError });
@@ -328,6 +325,10 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     }
     setPendingFile(null);
     setPendingPreviewUrl(null);
+    setPendingCompressedDataUrl(null);
+    setPendingCompressedMeta(null);
+    setCompressingPhoto(false);
+    setUploadProgress(null);
     setPhotoUploadError(null);
     if (cameraInputRef.current) cameraInputRef.current.value = '';
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -442,22 +443,20 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     setIsProductModalOpen(false);
   };
 
-  const handlePhotoSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const processSelectedPhotoFile = async (file: File) => {
     setError(null);
     setPhotoUploadError(null);
 
-    const looksLikeImage =
-      (file.type && file.type.startsWith('image/')) ||
-      /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(file.name);
-
-    if (!looksLikeImage) {
-      setError('Please select a valid image file (JPG, PNG, or WebP).');
+    if (!isSupportedImageFile(file)) {
+      const msg = 'Please select a valid image file (JPG, PNG, or WebP).';
+      setPhotoUploadError(msg);
+      setError(msg);
       return;
     }
-    if (file.size > 15 * 1024 * 1024) {
-      setError('Selected image must be smaller than 15 MB.');
+    if (file.size > MAX_IMAGE_INPUT_FILE_BYTES) {
+      const msg = 'Selected image must be smaller than 20 MB.';
+      setPhotoUploadError(msg);
+      setError(msg);
       return;
     }
 
@@ -467,6 +466,43 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     const localPreview = URL.createObjectURL(file);
     setPendingFile(file);
     setPendingPreviewUrl(localPreview);
+    setPendingCompressedDataUrl(null);
+    setPendingCompressedMeta(null);
+    setCompressingPhoto(true);
+    setUploadProgress(10);
+
+    try {
+      const compressed = await compressImageToFreeDataUrl(file, {
+        target: 'product',
+        onProgress: (pct) => setUploadProgress(pct),
+      });
+      setPendingCompressedDataUrl(compressed.dataUrl);
+      setPendingCompressedMeta({
+        binaryBytes: compressed.binaryBytes,
+        width: compressed.width,
+        height: compressed.height,
+      });
+      setPendingPreviewUrl(null);
+      URL.revokeObjectURL(localPreview);
+      setPhotoUploadError(null);
+    } catch (compressErr: unknown) {
+      const msg = formatReadableFirebaseError(compressErr);
+      setPendingCompressedDataUrl(null);
+      setPendingCompressedMeta(null);
+      setPhotoUploadError(msg);
+      setError(
+        `${msg} You can click "Retry Photo" or "Upload Product Without Photo".`
+      );
+    } finally {
+      setCompressingPhoto(false);
+      setUploadProgress(null);
+    }
+  };
+
+  const handlePhotoSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    void processSelectedPhotoFile(file);
   };
 
   const handleClearPhoto = () => {
@@ -603,21 +639,37 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     try {
       let finalImageUrl = imageUrl.trim();
       if (pendingFile && !skipPendingPhoto) {
-        try {
-          setUploadProgress(0);
-          finalImageUrl = await uploadImageToStorage(pendingFile, 'products', (pct) => {
-            setUploadProgress(pct);
-          });
-        } catch (photoErr: unknown) {
-          const msg = formatReadableFirebaseError(photoErr);
-          setPhotoUploadError(msg);
-          setError(
-            `${msg} You can click "Retry Photo Upload" or "Upload Product Without Photo" below.`
-          );
-          modalFormRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
-          setSaving(false);
-          setUploadProgress(null);
-          return;
+        if (pendingCompressedDataUrl) {
+          finalImageUrl = pendingCompressedDataUrl;
+        } else {
+          try {
+            setCompressingPhoto(true);
+            setUploadProgress(10);
+            const compressed = await compressImageToFreeDataUrl(pendingFile, {
+              target: 'product',
+              onProgress: (pct) => setUploadProgress(pct),
+            });
+            finalImageUrl = compressed.dataUrl;
+            setPendingCompressedDataUrl(compressed.dataUrl);
+            setPendingCompressedMeta({
+              binaryBytes: compressed.binaryBytes,
+              width: compressed.width,
+              height: compressed.height,
+            });
+          } catch (photoErr: unknown) {
+            const msg = formatReadableFirebaseError(photoErr);
+            setPhotoUploadError(msg);
+            setError(
+              `${msg} You can click "Retry Photo" or "Upload Product Without Photo" below.`
+            );
+            modalFormRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+            setSaving(false);
+            setCompressingPhoto(false);
+            setUploadProgress(null);
+            return;
+          } finally {
+            setCompressingPhoto(false);
+          }
         }
       }
 
@@ -923,7 +975,7 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     }
   };
 
-  const activePreviewSrc = pendingPreviewUrl || imageUrl;
+  const activePreviewSrc = pendingCompressedDataUrl || pendingPreviewUrl || imageUrl;
   const confirmUsage = confirmProduct ? getProductUsage(confirmProduct.id) : null;
   const canPermanentlyDelete = Boolean(
     confirmUsage &&
@@ -1919,15 +1971,6 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
             </div>
 
             <form ref={modalFormRef} onSubmit={handleSaveProduct} className="p-5 sm:p-6 overflow-y-auto space-y-4">
-              {storageStatus && !storageStatus.available && (
-                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950 space-y-1">
-                  <p className="font-bold">Firebase Storage Photo Bucket Not Yet Enabled</p>
-                  <p>
-                    {storageStatus.reason} You can still upload and publish products using Name + Selling Price (or a Quick Icon) without selecting a photo file.
-                  </p>
-                </div>
-              )}
-
               {error && (
                 <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800 space-y-2.5">
                   <p className="font-medium">{error}</p>
@@ -1935,16 +1978,16 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        disabled={saving}
-                        onClick={() => void submitProduct(false)}
+                        disabled={saving || compressingPhoto}
+                        onClick={() => void processSelectedPhotoFile(pendingFile)}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-800 hover:bg-red-100"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
-                        Retry Photo Upload
+                        Retry Photo
                       </button>
                       <button
                         type="button"
-                        disabled={saving}
+                        disabled={saving || compressingPhoto}
                         onClick={() => {
                           resetPendingPhoto();
                           void submitProduct(true);
@@ -2084,22 +2127,28 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                       </p>
                     )}
 
-                    {pendingFile && (
+                    {pendingFile && pendingCompressedMeta && !compressingPhoto && !photoUploadError && (
                       <p className="text-[11px] font-medium text-[#0F5132]">
-                        Selected: {pendingFile.name} (auto-resized &amp; uploaded on save)
+                        Ready: {pendingFile.name} · {Math.ceil(pendingCompressedMeta.binaryBytes / 1024)} KB ({pendingCompressedMeta.width}×{pendingCompressedMeta.height}px · free Firestore storage)
                       </p>
                     )}
 
-                    {uploadProgress !== null && (
+                    {pendingFile && !pendingCompressedMeta && !compressingPhoto && !photoUploadError && (
+                      <p className="text-[11px] font-medium text-[#0F5132]">
+                        Selected: {pendingFile.name} (auto-compressed under 300 KB before saving)
+                      </p>
+                    )}
+
+                    {(compressingPhoto || uploadProgress !== null) && (
                       <div className="space-y-1">
                         <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
                           <div
                             className="h-full bg-[#0F5132] transition-all"
-                            style={{ width: `${uploadProgress}%` }}
+                            style={{ width: `${uploadProgress ?? 50}%` }}
                           />
                         </div>
                         <p className="text-[11px] text-slate-600 font-mono">
-                          Uploading photo... {uploadProgress}%
+                          Compressing &amp; preparing photo... {uploadProgress ?? 50}%
                         </p>
                       </div>
                     )}
@@ -2463,16 +2512,16 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        disabled={saving}
-                        onClick={() => void submitProduct(false)}
+                        disabled={saving || compressingPhoto}
+                        onClick={() => void processSelectedPhotoFile(pendingFile)}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-800 hover:bg-red-100"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
-                        Retry Photo Upload
+                        Retry Photo
                       </button>
                       <button
                         type="button"
-                        disabled={saving}
+                        disabled={saving || compressingPhoto}
                         onClick={() => {
                           resetPendingPhoto();
                           void submitProduct(true);
@@ -2497,16 +2546,16 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
+                  disabled={saving || compressingPhoto}
                   className="px-6 py-2 rounded-lg bg-[#0F5132] text-xs font-bold text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px] tracking-wide"
                 >
-                  {saving
-                    ? uploadProgress !== null
-                      ? `UPLOADING PHOTO ${uploadProgress}%...`
-                      : 'SAVING TO FIREBASE...'
-                    : editingProduct
-                      ? 'SAVE CHANGES'
-                      : 'UPLOAD PRODUCT'}
+                  {compressingPhoto
+                    ? `PREPARING PHOTO ${uploadProgress ?? 50}%...`
+                    : saving
+                      ? 'SAVING TO FIREBASE...'
+                      : editingProduct
+                        ? 'SAVE CHANGES'
+                        : 'UPLOAD PRODUCT'}
                 </button>
               </div>
             </form>

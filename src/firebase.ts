@@ -2,7 +2,6 @@ import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getMessaging, isSupported, type Messaging } from 'firebase/messaging';
-import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
 
 export const PRIMARY_ADMIN_EMAIL = 'mdsayedafridikhan1998@gmail.com';
@@ -11,7 +10,6 @@ export const firebaseApp = initializeApp(firebaseConfig);
 export const auth = getAuth(firebaseApp);
 export const googleProvider = new GoogleAuthProvider();
 export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
-export const storage = getStorage(firebaseApp);
 
 let messagingInstance: Messaging | null = null;
 export async function getFirebaseMessaging(): Promise<Messaging | null> {
@@ -29,7 +27,6 @@ export async function getFirebaseMessaging(): Promise<Messaging | null> {
 export const firebaseDiagnostics = {
   projectId: firebaseConfig.projectId,
   firestoreDatabaseId: firebaseConfig.firestoreDatabaseId,
-  storageBucket: firebaseConfig.storageBucket,
   messagingSenderId: firebaseConfig.messagingSenderId,
   hasRecaptchaSiteKey: Boolean(firebaseConfig.recaptchaSiteKey),
   hasVapidKey: Boolean(import.meta.env?.VITE_FIREBASE_VAPID_KEY),
