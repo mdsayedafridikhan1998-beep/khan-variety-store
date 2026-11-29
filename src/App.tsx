@@ -285,6 +285,12 @@ export default function App() {
           } catch (err) {
             handleFirestoreError(err, OperationType.CREATE, `users/${currentUser.uid}`);
           }
+        } else if (teamMemberLoaded && teamMember) {
+          setUserProfile(null);
+          setNeedsProfileCompletion(false);
+          if (authModalOpen) {
+            setAuthModalOpen(false);
+          }
         } else if (teamMemberLoaded && !teamMember) {
           setUserProfile(null);
           setNeedsProfileCompletion(true);

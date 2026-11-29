@@ -40,6 +40,34 @@ jobs:
       - name: Sync web bundle to Capacitor Android
         run: npx cap sync android
 
+      - name: Configure google-services.json if provided via GitHub Secret
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -f android/app/google-services.json ]; then
+            echo "Using committed android/app/google-services.json"
+          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            case "$GOOGLE_SERVICES_JSON" in
+              \{*) printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json ;;
+              *) printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > android/app/google-services.json ;;
+            esac
+            echo "Wrote android/app/google-services.json from GOOGLE_SERVICES_JSON secret"
+          else
+            echo "::warning::android/app/google-services.json not found. Email/Password and Mobile OTP still build, while native Google Sign-In requires google-services.json."
+          fi
+
+      - name: Configure persistent Android signing keystore if provided via GitHub Secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/ci-signing.keystore
+            echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/app/ci-signing.keystore" >> "$GITHUB_ENV"
+            echo "Using persistent signing keystore from ANDROID_KEYSTORE_BASE64 secret"
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 not set; Gradle will use default debug.keystore."
+          fi
+
       - name: Set up Java 21 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -66,10 +94,19 @@ jobs:
 
       - name: Build Android Debug APK
         working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleDebug --no-daemon
 
-      - name: Verify generated APK exists
-        run: ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Verify APK and print signing SHA-1 / SHA-256 fingerprints
+        run: |
+          ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+          echo "### APK Certificate Fingerprints (for Firebase Console Android App)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          keytool -printcert -jarfile android/app/build/outputs/apk/debug/app-debug.apk | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

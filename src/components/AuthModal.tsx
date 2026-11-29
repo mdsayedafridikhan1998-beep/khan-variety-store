@@ -6,17 +6,20 @@ import {
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPhoneNumber,
-  signInWithPopup,
-  signOut,
   type ConfirmationResult,
   type User,
 } from 'firebase/auth';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { AlertCircle, CheckCircle2, Mail, Phone, RefreshCw, ShieldCheck, X } from 'lucide-react';
-import { auth, db, googleProvider } from '../firebase';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { AlertCircle, CheckCircle2, Mail, Phone, RefreshCw, X } from 'lucide-react';
+import { auth, db } from '../firebase';
 import { isNativeCapacitor, registerBackAction } from '../lib/capacitorBridge';
 import { OperationType, handleFirestoreError } from '../lib/firestoreError';
 import { APP_NAME } from '../lib/format';
+import {
+  formatGoogleAuthError,
+  signInWithGoogleUnified,
+  signOutUnified,
+} from '../lib/nativeAuth';
 import { AppLogo } from './AppLogo';
 
 interface AuthModalProps {
@@ -27,6 +30,27 @@ interface AuthModalProps {
   shopName: string;
 }
 
+const GoogleMark: React.FC = () => (
+  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+    <path
+      fill="#4285F4"
+      d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+    />
+    <path
+      fill="#34A853"
+      d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+    />
+    <path
+      fill="#EA4335"
+      d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+    />
+  </svg>
+);
+
 export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   onClose,
@@ -35,7 +59,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   shopName,
 }) => {
   const inNativeApp = isNativeCapacitor();
-  const [authTab, setAuthTab] = useState<'otp' | 'google'>('otp');
+  const [authTab, setAuthTab] = useState<'otp' | 'email'>('otp');
   const [emailMode, setEmailMode] = useState<'signin' | 'signup'>('signin');
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
@@ -44,6 +68,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [otpCode, setOtpCode] = useState('');
   const [confirmation, setConfirmation] = useState<ConfirmationResult | null>(null);
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [phoneAuthMissingHint, setPhoneAuthMissingHint] = useState(false);
@@ -83,6 +108,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   if (!isOpen) return null;
 
+  const isAnyBusy = loading || googleLoading;
+
   const isEmailUnverifiedUser = Boolean(
     currentUser && !currentUser.emailVerified && !currentUser.phoneNumber
   );
@@ -92,6 +119,42 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     if (cleaned.startsWith('+')) return cleaned;
     const digits = cleaned.replace(/\D/g, '');
     return `+91${digits}`;
+  };
+
+  const saveCustomerProfile = async (targetUser: User) => {
+    const userRef = doc(db, 'users', targetUser.uid);
+    try {
+      const existingSnap = await getDoc(userRef);
+      if (existingSnap.exists()) {
+        // Preserve existing customer/owner profile, role, and permissions without duplicating or overwriting
+        return;
+      }
+    } catch {
+      // Proceed to create if read check was unavailable before creation
+    }
+
+    const cleanName = (fullName.trim() || targetUser.displayName || '').slice(0, 100);
+    const cleanMobile = mobile.trim().slice(0, 20);
+    if (cleanName.length < 2) {
+      throw new Error('Please enter your full name.');
+    }
+    if (cleanMobile.replace(/\D/g, '').length < 7) {
+      throw new Error('Please enter a valid mobile number.');
+    }
+    try {
+      await setDoc(userRef, {
+        uid: targetUser.uid,
+        fullName: cleanName,
+        mobile: cleanMobile,
+        email: targetUser.email || '',
+        role: 'customer',
+        isBlocked: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `users/${targetUser.uid}`);
+    }
   };
 
   const handleSendOtp = async (e: React.FormEvent) => {
@@ -133,8 +196,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         setPhoneAuthMissingHint(true);
         setError(
           inNativeApp
-            ? 'Mobile OTP reCAPTCHA could not verify inside Android WebView (ensure "localhost" is in Firebase Authorized Domains and Phone sign-in is enabled). You can also sign in with Email & Password below.'
-            : 'Mobile OTP is not yet enabled in Firebase Console (Authentication -> Sign-in method -> Phone). You can sign in immediately with Google or Email below.'
+            ? 'Mobile OTP verification could not complete here (ensure "localhost" is in Firebase Authorized Domains and Phone sign-in is enabled). You can also Continue with Google or Email & Password.'
+            : 'Mobile OTP is not yet enabled in Firebase Console (Authentication -> Sign-in method -> Phone). You can sign in immediately with Google or Email.'
         );
       } else {
         setError(message);
@@ -176,27 +239,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleGoogleSignIn = async () => {
     setError(null);
     setInfoMsg(null);
-    setLoading(true);
+    setPhoneAuthMissingHint(false);
+    setGoogleLoading(true);
     try {
-      await signInWithPopup(auth, googleProvider);
-      // App.tsx listener will detect if profile exists or needs completion
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        inNativeApp ||
-        code.includes('operation-not-supported-in-this-environment') ||
-        code.includes('popup-blocked') ||
-        msg.includes('disallowed_useragent')
-      ) {
-        setError(
-          'Google Sign-In popup is blocked inside Android WebView unless native Google Sign-In (google-services.json + SHA-1) is configured. Please use Email & Password below or Mobile OTP.'
-        );
-      } else if (!msg.includes('popup-closed-by-user')) {
-        setError(msg);
+      const result = await signInWithGoogleUnified();
+      if (result.cancelled) {
+        return;
       }
+      // App.tsx auth/profile/team listeners will automatically load existing profile/roles
+      // or transition to profile completion if first-time customer.
+    } catch (err: unknown) {
+      setError(formatGoogleAuthError(err));
     } finally {
-      setLoading(false);
+      setGoogleLoading(false);
     }
   };
 
@@ -239,9 +294,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           'Email/Password sign-in is not enabled yet in Firebase Console (Authentication -> Sign-in method -> Email/Password).'
         );
       } else if (code.includes('invalid-credential') || code.includes('wrong-password')) {
-        setError('Invalid email or password. Use "Forgot password?" if needed.');
+        setError('Invalid email or password. Use "Forgot?" if needed.');
       } else if (code.includes('email-already-in-use')) {
-        setError('An account already exists with this email. Switch to Sign In.');
+        setError('An account already exists with this email. Switch to Sign In or Continue with Google.');
       } else {
         setError(err instanceof Error ? err.message : 'Email sign-in failed.');
       }
@@ -304,31 +359,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const saveCustomerProfile = async (targetUser: User) => {
-    const cleanName = fullName.trim().slice(0, 100);
-    const cleanMobile = mobile.trim().slice(0, 20);
-    if (cleanName.length < 2) {
-      throw new Error('Please enter your full name.');
-    }
-    if (cleanMobile.replace(/\D/g, '').length < 7) {
-      throw new Error('Please enter a valid mobile number.');
-    }
-    try {
-      await setDoc(doc(db, 'users', targetUser.uid), {
-        uid: targetUser.uid,
-        fullName: cleanName,
-        mobile: cleanMobile,
-        email: targetUser.email || '',
-        role: 'customer',
-        isBlocked: false,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `users/${targetUser.uid}`);
-    }
-  };
-
   const handleCompleteOnboarding = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
@@ -382,10 +412,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {phoneAuthMissingHint && (
                   <button
                     type="button"
-                    onClick={() => setAuthTab('google')}
+                    onClick={() => setAuthTab('email')}
                     className="mt-2 font-semibold underline text-red-900"
                   >
-                    Switch to Email / Google Sign-In
+                    Switch to Email &amp; Password
                   </button>
                 )}
               </div>
@@ -411,7 +441,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <div className="flex flex-col gap-2">
                   <button
                     type="button"
-                    disabled={loading}
+                    disabled={isAnyBusy}
                     onClick={handleRefreshEmailVerification}
                     className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px]"
                   >
@@ -420,7 +450,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={loading}
+                    disabled={isAnyBusy}
                     onClick={handleResendVerification}
                     className="w-full rounded-lg border border-stone-300 bg-white py-2.5 text-xs font-medium text-stone-800 hover:bg-stone-50 disabled:opacity-50 min-h-[40px]"
                   >
@@ -428,8 +458,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={loading}
-                    onClick={() => void signOut(auth)}
+                    disabled={isAnyBusy}
+                    onClick={() => void signOutUnified()}
                     className="w-full text-xs text-stone-500 hover:text-stone-900 py-1.5"
                   >
                     Sign out and use another account
@@ -438,9 +468,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             ) : (
               <form onSubmit={handleCompleteOnboarding} className="space-y-4">
-                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-900 flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                  <span>Signed in as {currentUser.email || currentUser.phoneNumber}</span>
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-900 flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 min-w-0 truncate">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span className="truncate">Signed in as {currentUser.email || currentUser.phoneNumber}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void signOutUnified()}
+                    className="text-[11px] font-medium text-emerald-950 underline shrink-0"
+                  >
+                    Switch
+                  </button>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-stone-700 mb-1.5">Full Name</label>
@@ -466,7 +505,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
                 <button
                   type="submit"
-                  disabled={loading}
+                  disabled={isAnyBusy}
                   className="w-full rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px]"
                 >
                   {loading ? 'Saving Profile...' : 'Save & Continue Shopping'}
@@ -475,139 +514,139 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-1 p-1 bg-stone-100 rounded-lg mb-5">
+              <div className="space-y-4">
                 <button
                   type="button"
-                  onClick={() => {
-                    setAuthTab('otp');
-                    setError(null);
-                    setInfoMsg(null);
-                  }}
-                  className={`py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    authTab === 'otp' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
-                  }`}
+                  onClick={handleGoogleSignIn}
+                  disabled={isAnyBusy}
+                  className="w-full flex items-center justify-center gap-3 rounded-lg border border-stone-300 bg-white py-2.5 px-4 text-sm font-medium text-stone-900 hover:bg-stone-50 disabled:opacity-50 min-h-[44px] shadow-2xs"
                 >
-                  Mobile OTP
+                  <GoogleMark />
+                  {googleLoading ? 'Opening Google Account...' : 'Continue with Google'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthTab('google');
-                    setError(null);
-                    setInfoMsg(null);
-                  }}
-                  className={`py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                    authTab === 'google' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
-                  }`}
-                >
-                  Google / Email Login
-                </button>
+
+                <div className="relative flex items-center py-1">
+                  <div className="flex-grow border-t border-stone-200" />
+                  <span className="mx-3 shrink text-[11px] font-medium uppercase tracking-wider text-stone-400">
+                    or continue with
+                  </span>
+                  <div className="flex-grow border-t border-stone-200" />
+                </div>
+
+                <div className="grid grid-cols-2 gap-1 p-1 bg-stone-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthTab('otp');
+                      setError(null);
+                      setInfoMsg(null);
+                    }}
+                    className={`py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      authTab === 'otp' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
+                    }`}
+                  >
+                    Mobile OTP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthTab('email');
+                      setError(null);
+                      setInfoMsg(null);
+                    }}
+                    className={`py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      authTab === 'email' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
+                    }`}
+                  >
+                    Email &amp; Password
+                  </button>
+                </div>
               </div>
 
-              {authTab === 'otp' ? (
-                !confirmation ? (
-                  <form onSubmit={handleSendOtp} className="space-y-4">
-                    <div>
-                      <label className="block text-xs font-medium text-stone-700 mb-1.5">Full Name</label>
-                      <input
-                        type="text"
-                        required
-                        value={fullName}
-                        onChange={(e) => setFullName(e.target.value)}
-                        placeholder="Enter your full name"
-                        className="w-full rounded-lg border border-stone-300 px-3.5 py-2.5 text-sm focus:border-[#0F5132] focus:outline-none"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-stone-700 mb-1.5">Mobile Number</label>
-                      <div className="flex">
-                        <span className="inline-flex items-center px-3 rounded-l-lg border border-r-0 border-stone-300 bg-stone-50 text-xs font-mono text-stone-600">
-                          +91
-                        </span>
+              <div className="mt-4">
+                {authTab === 'otp' ? (
+                  !confirmation ? (
+                    <form onSubmit={handleSendOtp} className="space-y-4">
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1.5">Full Name</label>
                         <input
-                          type="tel"
+                          type="text"
                           required
-                          value={mobile}
-                          onChange={(e) => setMobile(e.target.value)}
-                          placeholder="9876543210"
-                          className="w-full rounded-r-lg border border-stone-300 px-3.5 py-2.5 text-sm font-mono tabular-nums focus:border-[#0F5132] focus:outline-none"
+                          value={fullName}
+                          onChange={(e) => setFullName(e.target.value)}
+                          placeholder="Enter your full name"
+                          className="w-full rounded-lg border border-stone-300 px-3.5 py-2.5 text-sm focus:border-[#0F5132] focus:outline-none"
                         />
                       </div>
-                    </div>
-                    <div id={recaptchaContainerId} />
-                    <button
-                      type="submit"
-                      disabled={loading}
-                      className="w-full flex items-center justify-center gap-2 rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px]"
-                    >
-                      <Phone className="w-4 h-4" />
-                      {loading ? 'Sending OTP...' : 'Send Verification OTP'}
-                    </button>
-                    <p className="text-[11px] text-stone-500 text-center">
-                      Invited team members using mobile OTP will activate Owner Panel access automatically after verifying.
-                    </p>
-                  </form>
-                ) : (
-                  <form onSubmit={handleVerifyOtp} className="space-y-4">
-                    <p className="text-xs text-stone-600">
-                      Enter the 6-digit verification code sent to <strong>{formatPhoneE164(mobile)}</strong>.
-                    </p>
-                    <div>
-                      <label className="block text-xs font-medium text-stone-700 mb-1.5">6-Digit OTP</label>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={6}
-                        required
-                        value={otpCode}
-                        onChange={(e) => setOtpCode(e.target.value)}
-                        placeholder="123456"
-                        className="w-full rounded-lg border border-stone-300 px-3.5 py-2.5 text-center text-lg tracking-widest font-mono tabular-nums focus:border-[#0F5132] focus:outline-none"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      disabled={loading}
-                      className="w-full rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px]"
-                    >
-                      {loading ? 'Verifying...' : 'Verify & Create Account'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmation(null)}
-                      className="w-full text-xs text-stone-600 hover:text-stone-900 py-1"
-                    >
-                      Change mobile number
-                    </button>
-                  </form>
-                )
-              ) : (
-                <div className="space-y-4">
-                  <p className="text-xs text-stone-600 leading-relaxed">
-                    Sign in securely to {APP_NAME}. Invited staff, managers, and the shop owner will automatically unlock the Control Panel for {shopName}.
-                  </p>
-
-                  {inNativeApp ? (
-                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-[11px] text-amber-950 leading-relaxed">
-                      <strong>Android App Sign-In:</strong> Google popup sign-in is blocked inside Android WebView unless native Google Sign-In (<code className="font-mono">google-services.json</code> + SHA-1) is configured. Use <strong>Email &amp; Password</strong> below or <strong>Mobile OTP</strong>.
-                    </div>
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1.5">Mobile Number</label>
+                        <div className="flex">
+                          <span className="inline-flex items-center px-3 rounded-l-lg border border-r-0 border-stone-300 bg-stone-50 text-xs font-mono text-stone-600">
+                            +91
+                          </span>
+                          <input
+                            type="tel"
+                            required
+                            value={mobile}
+                            onChange={(e) => setMobile(e.target.value)}
+                            placeholder="9876543210"
+                            className="w-full rounded-r-lg border border-stone-300 px-3.5 py-2.5 text-sm font-mono tabular-nums focus:border-[#0F5132] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                      <div id={recaptchaContainerId} />
+                      <button
+                        type="submit"
+                        disabled={isAnyBusy}
+                        className="w-full flex items-center justify-center gap-2 rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px]"
+                      >
+                        <Phone className="w-4 h-4" />
+                        {loading ? 'Sending OTP...' : 'Send Verification OTP'}
+                      </button>
+                      <p className="text-[11px] text-stone-500 text-center">
+                        Invited team members using mobile OTP will activate Owner Panel access automatically after verifying.
+                      </p>
+                    </form>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={handleGoogleSignIn}
-                      disabled={loading}
-                      className="w-full flex items-center justify-center gap-3 rounded-lg border border-stone-300 bg-white py-2.5 px-4 text-sm font-medium text-stone-900 hover:bg-stone-50 disabled:opacity-50 min-h-[44px]"
-                    >
-                      <ShieldCheck className="w-4 h-4 text-[#0F5132]" />
-                      {loading ? 'Connecting...' : 'Continue with Google'}
-                    </button>
-                  )}
-
-                  <form onSubmit={handleEmailAuthSubmit} className="space-y-3 pt-2 border-t border-stone-100">
+                    <form onSubmit={handleVerifyOtp} className="space-y-4">
+                      <p className="text-xs text-stone-600">
+                        Enter the 6-digit verification code sent to <strong>{formatPhoneE164(mobile)}</strong>.
+                      </p>
+                      <div>
+                        <label className="block text-xs font-medium text-stone-700 mb-1.5">6-Digit OTP</label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          required
+                          value={otpCode}
+                          onChange={(e) => setOtpCode(e.target.value)}
+                          placeholder="123456"
+                          className="w-full rounded-lg border border-stone-300 px-3.5 py-2.5 text-center text-lg tracking-widest font-mono tabular-nums focus:border-[#0F5132] focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={isAnyBusy}
+                        className="w-full rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px]"
+                      >
+                        {loading ? 'Verifying...' : 'Verify & Continue'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmation(null)}
+                        className="w-full text-xs text-stone-600 hover:text-stone-900 py-1"
+                      >
+                        Change mobile number
+                      </button>
+                    </form>
+                  )
+                ) : (
+                  <form onSubmit={handleEmailAuthSubmit} className="space-y-3">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-medium text-stone-700 flex items-center gap-1.5">
                         <Mail className="w-3.5 h-3.5 text-[#0F5132]" />
-                        Email &amp; Password
+                        {emailMode === 'signin' ? 'Sign in with Email' : 'Create Email Account'}
                       </span>
                       <button
                         type="button"
@@ -627,7 +666,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       value={emailInput}
                       onChange={(e) => setEmailInput(e.target.value)}
                       placeholder="you@example.com"
-                      className="w-full rounded-lg border border-stone-300 px-3.5 py-2 text-sm focus:border-[#0F5132] focus:outline-none min-h-[42px]"
+                      className="w-full rounded-lg border border-stone-300 px-3.5 py-2.5 text-sm focus:border-[#0F5132] focus:outline-none min-h-[42px]"
                     />
                     <input
                       type="password"
@@ -636,13 +675,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       value={passwordInput}
                       onChange={(e) => setPasswordInput(e.target.value)}
                       placeholder="Password (min 6 characters)"
-                      className="w-full rounded-lg border border-stone-300 px-3.5 py-2 text-sm focus:border-[#0F5132] focus:outline-none min-h-[42px]"
+                      className="w-full rounded-lg border border-stone-300 px-3.5 py-2.5 text-sm focus:border-[#0F5132] focus:outline-none min-h-[42px]"
                     />
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 pt-1">
                       <button
                         type="submit"
-                        disabled={loading}
-                        className="flex-1 rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[42px]"
+                        disabled={isAnyBusy}
+                        className="flex-1 rounded-lg bg-[#0F5132] py-2.5 text-sm font-medium text-white hover:bg-[#0c4228] disabled:opacity-50 min-h-[44px]"
                       >
                         {loading
                           ? 'Please wait...'
@@ -653,33 +692,21 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       {emailMode === 'signin' && (
                         <button
                           type="button"
-                          disabled={loading}
+                          disabled={isAnyBusy}
                           onClick={handlePasswordReset}
-                          className="text-xs text-stone-600 hover:text-stone-900 px-2 py-2 whitespace-nowrap"
+                          className="text-xs text-stone-600 hover:text-stone-900 px-2.5 py-2 whitespace-nowrap"
                         >
                           Forgot?
                         </button>
                       )}
                     </div>
                   </form>
-                </div>
-              )}
-
-              <div className="mt-5 pt-4 border-t border-stone-100 text-center">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthTab(authTab === 'otp' ? 'google' : 'otp');
-                    setError(null);
-                    setInfoMsg(null);
-                  }}
-                  className="text-xs text-stone-500 hover:text-stone-800"
-                >
-                  {authTab === 'otp'
-                    ? 'Prefer Google / Email Login or Owner Login?'
-                    : 'Register or activate invite using Mobile OTP instead'}
-                </button>
+                )}
               </div>
+
+              <p className="mt-4 pt-3 border-t border-stone-100 text-[11px] text-stone-500 text-center leading-relaxed">
+                Invited staff, managers, and the shop owner will automatically unlock the Control Panel for {shopName} after signing in.
+              </p>
             </>
           )}
         </div>

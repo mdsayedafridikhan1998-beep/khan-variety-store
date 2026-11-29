@@ -16,8 +16,26 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (System.getenv("ANDROID_KEYSTORE_PATH") && file(System.getenv("ANDROID_KEYSTORE_PATH")).exists()) {
+            ciKeystore {
+                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
     buildTypes {
+        debug {
+            if (signingConfigs.findByName('ciKeystore') != null) {
+                signingConfig signingConfigs.ciKeystore
+            }
+        }
         release {
+            if (signingConfigs.findByName('ciKeystore') != null) {
+                signingConfig signingConfigs.ciKeystore
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
@@ -46,9 +64,20 @@ apply from: 'capacitor.build.gradle'
 
 try {
     def servicesJSON = file('google-services.json')
-    if (servicesJSON.text) {
+    if (servicesJSON.exists() && servicesJSON.text) {
         apply plugin: 'com.google.gms.google-services'
+    } else {
+        def appletConfigFile = file('../../firebase-applet-config.json')
+        if (appletConfigFile.exists()) {
+            def cfg = new groovy.json.JsonSlurper().parse(appletConfigFile)
+            android.defaultConfig.resValue "string", "google_app_id", cfg.appId.toString()
+            android.defaultConfig.resValue "string", "google_api_key", cfg.apiKey.toString()
+            android.defaultConfig.resValue "string", "project_id", cfg.projectId.toString()
+            android.defaultConfig.resValue "string", "gcm_defaultSenderId", cfg.messagingSenderId.toString()
+            android.defaultConfig.resValue "string", "google_storage_bucket", cfg.storageBucket.toString()
+        }
+        logger.info("google-services.json not found; using firebase-applet-config.json fallback so the app launches safely, while native Google Sign-In requires google-services.json.")
     }
 } catch(Exception e) {
-    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+    logger.info("google-services.json not found, google-services plugin not applied.")
 }

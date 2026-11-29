@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { signOut } from 'firebase/auth';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { AlertCircle, CheckCircle2, LogOut, ShieldAlert } from 'lucide-react';
-import { auth, db } from '../../firebase';
+import { db } from '../../firebase';
 import type { UserProfile } from '../../types';
 import { OperationType, handleFirestoreError } from '../../lib/firestoreError';
 import { APP_NAME } from '../../lib/format';
+import { signOutUnified } from '../../lib/nativeAuth';
 import { AppLogo } from '../AppLogo';
 import { PWAInstallButton } from '../PWAInstallButton';
 
@@ -193,7 +193,7 @@ export const CustomerAccountView: React.FC<CustomerAccountViewProps> = ({
         <PWAInstallButton variant="full" />
         <button
           type="button"
-          onClick={() => signOut(auth)}
+          onClick={() => void signOutUnified()}
           className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-stone-300 bg-white py-2.5 px-4 text-sm font-medium text-stone-800 hover:bg-stone-50 min-h-[44px]"
         >
           <LogOut className="w-4 h-4" />
