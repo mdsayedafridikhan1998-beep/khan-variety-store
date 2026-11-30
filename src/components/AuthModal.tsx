@@ -17,8 +17,11 @@ import { OperationType, handleFirestoreError } from '../lib/firestoreError';
 import { APP_NAME } from '../lib/format';
 import {
   formatGoogleAuthError,
+  formatPhoneAuthError,
+  sendNativePhoneOtp,
   signInWithGoogleUnified,
   signOutUnified,
+  verifyNativePhoneOtp,
 } from '../lib/nativeAuth';
 import { AppLogo } from './AppLogo';
 
@@ -67,6 +70,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [mobile, setMobile] = useState('');
   const [otpCode, setOtpCode] = useState('');
   const [confirmation, setConfirmation] = useState<ConfirmationResult | null>(null);
+  const [nativeVerificationId, setNativeVerificationId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -109,6 +113,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   if (!isOpen) return null;
 
   const isAnyBusy = loading || googleLoading;
+  const hasPendingOtp = Boolean(confirmation || nativeVerificationId);
 
   const isEmailUnverifiedUser = Boolean(
     currentUser && !currentUser.emailVerified && !currentUser.phoneNumber
@@ -157,8 +162,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const handleSendOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const sendWebOtpWithRecaptcha = async (phoneE164: string) => {
+    if (!recaptchaRef.current) {
+      recaptchaRef.current = new RecaptchaVerifier(auth, recaptchaContainerId, {
+        size: 'invisible',
+      });
+    }
+    const result = await signInWithPhoneNumber(auth, phoneE164, recaptchaRef.current);
+    setConfirmation(result);
+    setNativeVerificationId(null);
+  };
+
+  const handleSendOtp = async (e?: React.FormEvent, isResend = false) => {
+    e?.preventDefault();
     setError(null);
     setInfoMsg(null);
     setPhoneAuthMissingHint(false);
@@ -173,35 +189,54 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
+    const phoneE164 = formatPhoneE164(mobile);
     setLoading(true);
     try {
-      if (!recaptchaRef.current) {
-        recaptchaRef.current = new RecaptchaVerifier(auth, recaptchaContainerId, {
-          size: 'invisible',
-        });
+      if (inNativeApp) {
+        try {
+          const nativeRes = await sendNativePhoneOtp(phoneE164, isResend);
+          if (nativeRes.mode === 'auto-verified') {
+            await saveCustomerProfile(nativeRes.user);
+            onClose();
+            return;
+          }
+          setNativeVerificationId(nativeRes.verificationId);
+          setConfirmation(null);
+          if (isResend) {
+            setInfoMsg(`Verification code re-sent to ${phoneE164}.`);
+          }
+          return;
+        } catch (nativeErr: unknown) {
+          const nativeCode = (nativeErr as { code?: string })?.code || '';
+          const nativeMsg = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+          // Fallback to Web reCAPTCHA only if instant verification produced no code
+          if (nativeCode === 'auth/instant-verification-fallback' || nativeMsg.includes('NATIVE_INSTANT_VERIFIED')) {
+            await sendWebOtpWithRecaptcha(phoneE164);
+            return;
+          }
+          throw nativeErr;
+        }
+      } else {
+        await sendWebOtpWithRecaptcha(phoneE164);
+        if (isResend) {
+          setInfoMsg(`Verification code re-sent to ${phoneE164}.`);
+        }
       }
-      const phoneE164 = formatPhoneE164(mobile);
-      const result = await signInWithPhoneNumber(auth, phoneE164, recaptchaRef.current);
-      setConfirmation(result);
     } catch (err: unknown) {
       const code = (err as { code?: string })?.code || '';
       const message = err instanceof Error ? err.message : String(err);
       if (
         code.includes('operation-not-allowed') ||
         code.includes('invalid-app-credential') ||
+        code.includes('app-not-authorized') ||
         code.includes('captcha-check-failed') ||
         code.includes('unauthorized-domain') ||
-        message.includes('CONFIGURATION_NOT_FOUND')
+        message.includes('CONFIGURATION_NOT_FOUND') ||
+        message.toLowerCase().includes('play integrity')
       ) {
         setPhoneAuthMissingHint(true);
-        setError(
-          inNativeApp
-            ? 'Mobile OTP verification could not complete here (ensure "localhost" is in Firebase Authorized Domains and Phone sign-in is enabled). You can also Continue with Google or Email & Password.'
-            : 'Mobile OTP is not yet enabled in Firebase Console (Authentication -> Sign-in method -> Phone). You can sign in immediately with Google or Email.'
-        );
-      } else {
-        setError(message);
       }
+      setError(formatPhoneAuthError(err, inNativeApp));
       if (recaptchaRef.current) {
         try {
           recaptchaRef.current.clear();
@@ -217,7 +252,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!confirmation) return;
+    if (!confirmation && !nativeVerificationId) return;
     setError(null);
     setInfoMsg(null);
     if (otpCode.trim().length < 6) {
@@ -226,11 +261,26 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
     setLoading(true);
     try {
-      const cred = await confirmation.confirm(otpCode.trim());
-      await saveCustomerProfile(cred.user);
+      let verifiedUser: User;
+      if (nativeVerificationId) {
+        verifiedUser = await verifyNativePhoneOtp(nativeVerificationId, otpCode);
+      } else if (confirmation) {
+        const cred = await confirmation.confirm(otpCode.trim());
+        verifiedUser = cred.user;
+      } else {
+        throw new Error('OTP session expired. Please request a new code.');
+      }
+      await saveCustomerProfile(verifiedUser);
       onClose();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Invalid OTP code.');
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes('invalid-verification-code')) {
+        setError('Incorrect 6-digit OTP code. Please check the SMS and try again.');
+      } else if (msg.toLowerCase().includes('code-expired') || msg.toLowerCase().includes('session-expired')) {
+        setError('OTP code expired. Tap "Resend OTP" to request a fresh code.');
+      } else {
+        setError(msg || 'Invalid OTP code.');
+      }
     } finally {
       setLoading(false);
     }
@@ -565,8 +615,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <div className="mt-4">
                 {authTab === 'otp' ? (
-                  !confirmation ? (
-                    <form onSubmit={handleSendOtp} className="space-y-4">
+                  !hasPendingOtp ? (
+                    <form onSubmit={(e) => void handleSendOtp(e, false)} className="space-y-4">
                       <div>
                         <label className="block text-xs font-medium text-stone-700 mb-1.5">Full Name</label>
                         <input
@@ -625,6 +675,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                           className="w-full rounded-lg border border-stone-300 px-3.5 py-2.5 text-center text-lg tracking-widest font-mono tabular-nums focus:border-[#0F5132] focus:outline-none"
                         />
                       </div>
+                      <div id={recaptchaContainerId} />
                       <button
                         type="submit"
                         disabled={isAnyBusy}
@@ -632,13 +683,27 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       >
                         {loading ? 'Verifying...' : 'Verify & Continue'}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmation(null)}
-                        className="w-full text-xs text-stone-600 hover:text-stone-900 py-1"
-                      >
-                        Change mobile number
-                      </button>
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <button
+                          type="button"
+                          disabled={isAnyBusy}
+                          onClick={() => void handleSendOtp(undefined, true)}
+                          className="text-[#0F5132] font-medium hover:underline py-1"
+                        >
+                          Resend OTP
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmation(null);
+                            setNativeVerificationId(null);
+                            setOtpCode('');
+                          }}
+                          className="text-stone-600 hover:text-stone-900 py-1"
+                        >
+                          Change mobile number
+                        </button>
+                      </div>
                     </form>
                   )
                 ) : (

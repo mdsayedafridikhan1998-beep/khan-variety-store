@@ -17,6 +17,20 @@ android {
         }
     }
     signingConfigs {
+        debug {
+            if (System.getenv("ANDROID_KEYSTORE_PATH") && file(System.getenv("ANDROID_KEYSTORE_PATH")).exists()) {
+                storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            } else {
+                storeFile file('debug.keystore')
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+                storeType 'PKCS12'
+            }
+        }
         if (System.getenv("ANDROID_KEYSTORE_PATH") && file(System.getenv("ANDROID_KEYSTORE_PATH")).exists()) {
             ciKeystore {
                 storeFile file(System.getenv("ANDROID_KEYSTORE_PATH"))
@@ -28,9 +42,7 @@ android {
     }
     buildTypes {
         debug {
-            if (signingConfigs.findByName('ciKeystore') != null) {
-                signingConfig signingConfigs.ciKeystore
-            }
+            signingConfig signingConfigs.debug
         }
         release {
             if (signingConfigs.findByName('ciKeystore') != null) {
