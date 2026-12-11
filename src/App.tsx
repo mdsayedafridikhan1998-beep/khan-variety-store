@@ -11,7 +11,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { onMessage } from 'firebase/messaging';
-import { ClipboardList, ShoppingBag, Store, User as UserIcon } from 'lucide-react';
+import { ClipboardList, ShoppingBag, Sparkles, Store, User as UserIcon } from 'lucide-react';
 import { auth, db, getFirebaseMessaging, PRIMARY_ADMIN_EMAIL } from './firebase';
 import type {
   ActorAccessContext,
@@ -48,6 +48,14 @@ import {
 } from './lib/permissions';
 import { checkAndActivatePendingInvite } from './lib/teamOperations';
 import { exitCapacitorApp, setupCapacitorAndroidBackHandler } from './lib/capacitorBridge';
+import {
+  getDisplayProductName,
+  getDisplayUnitLabel,
+  getSavedShopLanguage,
+  requestMissingProductTranslations,
+  saveShopLanguage,
+  type ShopLanguage,
+} from './lib/bilingualDisplay';
 import { AppLogo } from './components/AppLogo';
 import { AuthModal } from './components/AuthModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -56,6 +64,7 @@ import { StorefrontView } from './components/customer/StorefrontView';
 import { CartDrawer } from './components/customer/CartDrawer';
 import { CustomerOrdersView } from './components/customer/CustomerOrdersView';
 import { CustomerAccountView } from './components/customer/CustomerAccountView';
+import { AiShoppingAssistant } from './components/customer/AiShoppingAssistant';
 import { AdminLayout } from './components/admin/AdminLayout';
 import {
   AdminDashboardView,
@@ -98,6 +107,9 @@ export default function App() {
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [language, setLanguage] = useState<ShopLanguage>(() => getSavedShopLanguage());
+  const [translationVersion, setTranslationVersion] = useState(0);
   const [cart, setCart] = useState<CartItem[]>([]);
 
   // Live Firestore state
@@ -122,6 +134,7 @@ export default function App() {
   const checkedInviteUidRef = useRef<string | null>(null);
   const backStateRef = useRef({
     cartOpen,
+    assistantOpen,
     authModalOpen,
     needsProfileCompletion,
     panelMode,
@@ -132,19 +145,24 @@ export default function App() {
   useEffect(() => {
     backStateRef.current = {
       cartOpen,
+      assistantOpen,
       authModalOpen,
       needsProfileCompletion,
       panelMode,
       adminTab,
       customerTab,
     };
-  }, [cartOpen, authModalOpen, needsProfileCompletion, panelMode, adminTab, customerTab]);
+  }, [cartOpen, assistantOpen, authModalOpen, needsProfileCompletion, panelMode, adminTab, customerTab]);
 
   useEffect(() => {
     return setupCapacitorAndroidBackHandler((canGoBack) => {
       const state = backStateRef.current;
       if (state.cartOpen) {
         setCartOpen(false);
+        return;
+      }
+      if (state.assistantOpen) {
+        setAssistantOpen(false);
         return;
       }
       if (state.authModalOpen && !state.needsProfileCompletion) {
@@ -479,6 +497,20 @@ export default function App() {
     return () => unsub();
   }, [canReadFullProducts]);
 
+  // Background AI translation for any unknown Firestore products or categories
+  useEffect(() => {
+    if (products.length === 0 && categories.length === 0) return;
+    let active = true;
+    void requestMissingProductTranslations(products, categories).then((updated) => {
+      if (updated && active) {
+        setTranslationVersion((v) => v + 1);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [products, categories]);
+
   // Sync live product stock/price/unit changes into active cart
   useEffect(() => {
     setCart((prev) =>
@@ -637,6 +669,11 @@ export default function App() {
     setTimeout(() => setToastMsg((cur) => (cur === msg ? null : cur)), 2800);
   };
 
+  const handleSelectLanguage = (nextLang: ShopLanguage) => {
+    setLanguage(nextLang);
+    saveShopLanguage(nextLang);
+  };
+
   const handleAddToCart = (product: Product, qty = 1, selectedUnit?: ProductUnitOption) => {
     const unitOpt = resolveProductUnitSelection(product, selectedUnit?.id);
     const maxPacks = getMaxPurchasablePacks(product.stock, unitOpt);
@@ -655,7 +692,13 @@ export default function App() {
       }
       return [...prev, { product, selectedUnit: unitOpt, quantity: Math.min(qty, maxPacks) }];
     });
-    showToast(`Added ${product.name} (${unitOpt.label}) to cart`);
+    const displayName = getDisplayProductName(product, language);
+    const displayUnit = getDisplayUnitLabel(unitOpt.label, language);
+    showToast(
+      language === 'bn'
+        ? `কার্টে যোগ হয়েছে: ${displayName} (${displayUnit})`
+        : `Added ${displayName} (${displayUnit}) to cart`
+    );
   };
 
   const handleUpdateCartQty = (productId: string, qty: number, unitOptionId?: string) => {
@@ -855,26 +898,26 @@ export default function App() {
     <div className="min-h-screen bg-[#FAF9F6] text-stone-900 flex flex-col">
       {/* Strict 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-stone-200">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-2.5 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 sm:gap-4 lg:gap-6">
           {/* Zone 1: Single-line App Brand + Editable Shop Name */}
           <button
             type="button"
             onClick={() => setCustomerTab('shop')}
-            className="flex items-center gap-2.5 text-left shrink-0 min-w-0"
+            className="flex items-center gap-1.5 sm:gap-2.5 text-left min-w-0 shrink"
           >
             <AppLogo size="sm" />
             <span className="flex flex-col min-w-0 leading-tight">
-              <span className="text-sm sm:text-base font-bold tracking-tight text-stone-900 whitespace-nowrap font-display">
+              <span className="text-xs sm:text-base font-bold tracking-tight text-stone-900 truncate max-w-[96px] sm:max-w-none font-display">
                 {APP_NAME}
               </span>
-              <span className="text-[11px] font-medium text-stone-500 truncate max-w-[155px] sm:max-w-[240px]">
+              <span className="hidden sm:block text-[11px] font-medium text-stone-500 truncate max-w-[190px] lg:max-w-[240px]">
                 {shop.shopName}
               </span>
             </span>
           </button>
 
           {/* Zone 2: Clean Text Navigation Links */}
-          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-stone-600">
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-stone-600">
             <button
               type="button"
               onClick={() => setCustomerTab('shop')}
@@ -882,7 +925,7 @@ export default function App() {
                 customerTab === 'shop' ? 'text-[#0F5132] font-semibold' : ''
               }`}
             >
-              Shop
+              {language === 'bn' ? 'দোকান' : 'Shop'}
             </button>
             <button
               type="button"
@@ -891,7 +934,7 @@ export default function App() {
                 customerTab === 'orders' ? 'text-[#0F5132] font-semibold' : ''
               }`}
             >
-              My Orders
+              {language === 'bn' ? 'আমার অর্ডার' : 'My Orders'}
             </button>
             <button
               type="button"
@@ -900,7 +943,13 @@ export default function App() {
                 customerTab === 'account' ? 'text-[#0F5132] font-semibold' : ''
               }`}
             >
-              {userProfile ? 'Account' : 'Sign In'}
+              {userProfile
+                ? language === 'bn'
+                  ? 'অ্যাকাউন্ট'
+                  : 'Account'
+                : language === 'bn'
+                  ? 'সাইন ইন'
+                  : 'Sign In'}
             </button>
             {hasAdminAccess && (
               <button
@@ -913,15 +962,59 @@ export default function App() {
             )}
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 3: Language Switch + Compact AI Button + Cart */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <div
+              role="group"
+              aria-label="Language switch"
+              className="inline-flex items-center rounded-lg border border-stone-200 bg-stone-100 p-0.5 shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => handleSelectLanguage('bn')}
+                aria-pressed={language === 'bn'}
+                className={`px-2 sm:px-2.5 py-1 rounded-md text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap min-h-[30px] sm:min-h-[32px] ${
+                  language === 'bn'
+                    ? 'bg-[#0F5132] text-white shadow-2xs'
+                    : 'text-stone-700 hover:text-stone-900'
+                }`}
+              >
+                বাংলা
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectLanguage('en')}
+                aria-pressed={language === 'en'}
+                className={`px-2 sm:px-2.5 py-1 rounded-md text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap min-h-[30px] sm:min-h-[32px] ${
+                  language === 'en'
+                    ? 'bg-[#0F5132] text-white shadow-2xs'
+                    : 'text-stone-700 hover:text-stone-900'
+                }`}
+              >
+                English
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setAssistantOpen(true)}
+              aria-label="AI Shopping Assistant"
+              title={language === 'bn' ? 'AI শপিং অ্যাসিস্ট্যান্ট' : 'AI Shopping Assistant'}
+              className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 sm:px-3 py-1.5 text-xs font-bold text-[#0F5132] hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-[40px]"
+            >
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>AI</span>
+            </button>
+
             <button
               type="button"
               onClick={() => setCartOpen(true)}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#0F5132] px-4 py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#0c4228] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
+              aria-label={`Cart (${totalCartItems})`}
+              className="inline-flex items-center gap-1.5 sm:gap-2 rounded-lg bg-[#0F5132] px-2.5 sm:px-4 py-1.5 sm:py-2 text-xs sm:text-sm font-medium text-white hover:bg-[#0c4228] transition-colors whitespace-nowrap shrink-0 min-h-[36px] sm:min-h-[40px]"
             >
-              <ShoppingBag className="w-4 h-4" />
-              <span className="font-mono tabular-nums">Cart ({totalCartItems})</span>
+              <ShoppingBag className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">{language === 'bn' ? 'কার্ট' : 'Cart'}</span>
+              <span className="font-mono tabular-nums">({totalCartItems})</span>
             </button>
           </div>
         </div>
@@ -936,16 +1029,21 @@ export default function App() {
             products={products}
             loading={catalogLoading}
             cart={cart}
+            language={language}
+            translationVersion={translationVersion}
             onAddToCart={handleAddToCart}
             onUpdateCartQty={handleUpdateCartQty}
             onOpenCart={() => setCartOpen(true)}
+            onOpenAssistant={() => setAssistantOpen(true)}
           />
         )}
 
         {customerTab === 'orders' && (
           <CustomerOrdersView
             orders={orders}
+            products={products}
             shop={shop}
+            language={language}
             isSignedIn={Boolean(currentUser)}
             onRequireAuth={() => setAuthModalOpen(true)}
           />
@@ -973,7 +1071,10 @@ export default function App() {
                 {APP_NAME} <span className="font-normal text-stone-500">· {shop.shopName}</span>
               </p>
               <p className="mt-0.5">
-                {shop.address} · Contact: {shop.contact} · Shop Pickup Only (Cash on Pickup)
+                {shop.address} · Contact: {shop.contact} ·{' '}
+                {language === 'bn'
+                  ? 'শুধুমাত্র দোকান থেকে পিকআপ (হাতে হাতে নগদ পেমেন্ট)'
+                  : 'Shop Pickup Only (Cash on Pickup)'}
               </p>
             </div>
           </div>
@@ -985,7 +1086,7 @@ export default function App() {
                 onClick={() => setAuthModalOpen(true)}
                 className="text-stone-700 font-medium hover:underline"
               >
-                Customer / Owner Login
+                {language === 'bn' ? 'ক্রেতা / মালিক লগইন' : 'Customer / Owner Login'}
               </button>
             )}
           </div>
@@ -1002,7 +1103,7 @@ export default function App() {
           }`}
         >
           <Store className="w-5 h-5" />
-          <span>Shop</span>
+          <span>{language === 'bn' ? 'দোকান' : 'Shop'}</span>
         </button>
         <button
           type="button"
@@ -1010,7 +1111,9 @@ export default function App() {
           className="flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium text-stone-600 relative"
         >
           <ShoppingBag className="w-5 h-5" />
-          <span>Cart ({totalCartItems})</span>
+          <span>
+            {language === 'bn' ? `কার্ট (${totalCartItems})` : `Cart (${totalCartItems})`}
+          </span>
         </button>
         <button
           type="button"
@@ -1020,7 +1123,7 @@ export default function App() {
           }`}
         >
           <ClipboardList className="w-5 h-5" />
-          <span>Orders</span>
+          <span>{language === 'bn' ? 'অর্ডার' : 'Orders'}</span>
         </button>
         <button
           type="button"
@@ -1030,9 +1133,29 @@ export default function App() {
           }`}
         >
           <UserIcon className="w-5 h-5" />
-          <span>{userProfile ? 'Account' : 'Sign In'}</span>
+          <span>
+            {userProfile
+              ? language === 'bn'
+                ? 'অ্যাকাউন্ট'
+                : 'Account'
+              : language === 'bn'
+                ? 'সাইন ইন'
+                : 'Sign In'}
+          </span>
         </button>
       </nav>
+
+      {/* AI Shopping Assistant Drawer */}
+      <AiShoppingAssistant
+        isOpen={assistantOpen}
+        onClose={() => setAssistantOpen(false)}
+        products={products}
+        shop={shop}
+        cart={cart}
+        language={language}
+        onAddToCart={handleAddToCart}
+        onOpenCart={() => setCartOpen(true)}
+      />
 
       {/* Cart Slide-over Drawer */}
       <CartDrawer
@@ -1041,6 +1164,7 @@ export default function App() {
         cart={cart}
         shop={shop}
         userProfile={userProfile}
+        language={language}
         onUpdateQty={handleUpdateCartQty}
         onRemoveItem={(pid, unitId) =>
           setCart((prev) =>

@@ -11,12 +11,14 @@ import {
   EyeOff,
   FolderPlus,
   ImagePlus,
+  Languages,
   Minus,
   PackageX,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  Sparkles,
   Square,
   Star,
   Trash2,
@@ -50,6 +52,16 @@ import {
   compressImageToFreeDataUrl,
   isSupportedImageFile,
 } from '../../lib/imageCompression';
+import {
+  matchesBilingualProductQuery,
+  normalizeProductInput,
+} from '../../lib/bengaliNormalizer';
+import {
+  extractCustomTranslations,
+  mergeCustomTranslationsIntoOtherDetails,
+  resolveProductDisplayNames,
+} from '../../lib/bilingualDisplay';
+import { normalizeProductWithAssistant } from '../../lib/aiShoppingAssistant';
 import {
   adjustProductStock,
   archiveOrRestoreProduct,
@@ -162,6 +174,8 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
 
   const [name, setName] = useState('');
+  const [customBnName, setCustomBnName] = useState('');
+  const [customEnName, setCustomEnName] = useState('');
   const [description, setDescription] = useState('');
   const [barcode, setBarcode] = useState('');
   const [otherDetails, setOtherDetails] = useState('');
@@ -190,6 +204,8 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [aiNormalizing, setAiNormalizing] = useState(false);
+  const [aiNormalizeNote, setAiNormalizeNote] = useState<string | null>(null);
 
   // Inline Stock Modal State
   const [stockModal, setStockModal] = useState<{
@@ -315,13 +331,7 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
       }
       if (stockFilter === 'out_of_stock' && p.stock > 0) return false;
       if (catFilter !== 'all' && p.categoryId !== catFilter) return false;
-      if (
-        q &&
-        !(p.name || '').toLowerCase().includes(q) &&
-        !(p.categoryName || '').toLowerCase().includes(q) &&
-        !(p.description || '').toLowerCase().includes(q) &&
-        !(p.barcode || '').toLowerCase().includes(q)
-      ) {
+      if (q && !matchesBilingualProductQuery(p, search)) {
         return false;
       }
       return true;
@@ -391,6 +401,8 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     setViewingProduct(null);
     setEditingProduct(null);
     setName('');
+    setCustomBnName('');
+    setCustomEnName('');
     setDescription('');
     setBarcode('');
     setOtherDetails('');
@@ -407,6 +419,7 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     setIsFeatured(false);
     setDisplayOrder(String(products.filter((p) => !p.isArchived).length + 1));
     setError(null);
+    setAiNormalizeNote(null);
     setPhotoUploadError(null);
     setUploadProgress(null);
     setIsProductModalOpen(true);
@@ -458,10 +471,13 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     resetPendingPhoto();
     setViewingProduct(null);
     setEditingProduct(p);
+    const extracted = extractCustomTranslations(p.otherDetails);
     setName(p.name);
+    setCustomBnName(extracted.customBn);
+    setCustomEnName(extracted.customEn);
     setDescription(p.description || '');
     setBarcode(p.barcode || '');
-    setOtherDetails(p.otherDetails || '');
+    setOtherDetails(extracted.cleanNotes);
     setCategoryId(p.categoryId === 'general' ? '' : p.categoryId);
     setSellingPrice(String(p.sellingPrice));
     setPurchaseCost(p.purchaseCost > 0 ? String(p.purchaseCost) : '');
@@ -484,6 +500,7 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     setIsFeatured(Boolean(p.isFeatured));
     setDisplayOrder(String(p.displayOrder ?? 0));
     setError(null);
+    setAiNormalizeNote(null);
     setPhotoUploadError(null);
     setUploadProgress(null);
     setIsProductModalOpen(true);
@@ -731,6 +748,11 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
           Math.abs(Number(qty.toFixed(3)) - initialEditStock) > 0.0001
       );
 
+      const mergedOtherDetails = mergeCustomTranslationsIntoOtherDetails(otherDetails, {
+        bn: customBnName,
+        en: customEnName,
+      });
+
       await saveProductWithAudit({
         existingId: editingProduct?.id,
         actorId,
@@ -738,7 +760,7 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
         name: trimmedName,
         description,
         barcode,
-        otherDetails,
+        otherDetails: mergedOtherDetails,
         categoryId: finalCatId,
         categoryName: finalCatName,
         sellingPrice: effectiveSell,
@@ -1040,6 +1062,76 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   const publishedOutOfStockCount = products.filter(
     (p) => !p.isArchived && p.stock <= 0 && p.isPublished
   ).length;
+
+  const liveResolvedDisplay = useMemo(() => {
+    const catName = categories.find((c) => c.id === categoryId)?.name || 'General';
+    const previewOther = mergeCustomTranslationsIntoOtherDetails(otherDetails, {
+      bn: customBnName,
+      en: customEnName,
+    });
+    return resolveProductDisplayNames({
+      name: name.trim() || 'Product',
+      otherDetails: previewOther,
+      categoryName: catName,
+    });
+  }, [name, customBnName, customEnName, otherDetails, categoryId, categories]);
+
+  const liveNormalizedSuggestion = useMemo(() => {
+    if (!name.trim()) return null;
+    const catName = categories.find((c) => c.id === categoryId)?.name;
+    return normalizeProductInput({
+      name,
+      description,
+      unit,
+      categoryName: catName,
+    });
+  }, [name, description, unit, categoryId, categories]);
+
+  const handleApplyAiNormalization = async () => {
+    if (!name.trim() || aiNormalizing) return;
+    setAiNormalizing(true);
+    setAiNormalizeNote(null);
+    try {
+      const catName = categories.find((c) => c.id === categoryId)?.name;
+      const result = await normalizeProductWithAssistant({
+        rawName: name,
+        description,
+        categoryName: catName,
+      });
+      // Non-destructive: populate customer Bengali & English display overrides without overwriting owner's raw product.name
+      if (result.bengaliName) {
+        setCustomBnName(result.bengaliName.slice(0, 100));
+      }
+      if (result.englishName && result.englishName.toLowerCase() !== name.trim().toLowerCase()) {
+        setCustomEnName(result.englishName.slice(0, 100));
+      }
+      if (PRODUCT_UNITS.includes(result.suggestedUnit as ProductUnit)) {
+        setUnit(result.suggestedUnit as ProductUnit);
+      }
+      if (!description.trim() && result.suggestedDescription) {
+        setDescription(result.suggestedDescription.slice(0, 1000));
+      }
+      if (result.searchKeywords.length > 0) {
+        const tagText = `Search tags: ${result.searchKeywords.join(', ')}`;
+        setOtherDetails((prev) =>
+          prev.trim()
+            ? prev.includes('Search tags:')
+              ? prev
+              : `${prev.trim()} · ${tagText}`.slice(0, 380)
+            : tagText.slice(0, 380)
+        );
+      }
+      setAiNormalizeNote(
+        result.source === 'gemini'
+          ? 'Suggested Bengali & English customer names using Gemini (original name kept intact).'
+          : 'Suggested Bengali & English customer names from dictionary (original name kept intact).'
+      );
+    } catch (err: unknown) {
+      setAiNormalizeNote(formatReadableFirebaseError(err));
+    } finally {
+      setAiNormalizing(false);
+    }
+  };
 
   return (
     <div className="space-y-5 pb-24 lg:pb-10">
@@ -1453,6 +1545,26 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                                       <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-400 shrink-0" />
                                     )}
                                   </div>
+                                  {(() => {
+                                    const disp = resolveProductDisplayNames(p);
+                                    return (
+                                      <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                        <span className="text-[11px] text-[#0F5132] font-medium truncate max-w-[190px]">
+                                          বাংলা: {disp.bn}
+                                        </span>
+                                        {!disp.hasConfirmedBengali && canEditProducts && (
+                                          <button
+                                            type="button"
+                                            onClick={() => openEditProductModal(p)}
+                                            className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 hover:bg-amber-100"
+                                            title="Review or set Bengali name for this product"
+                                          >
+                                            Review BN
+                                          </button>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
                                   <p className="text-xs text-slate-500 truncate max-w-[240px]">
                                     Base: {p.unit}
                                     {p.unitPrices && p.unitPrices.length > 0
@@ -1697,6 +1809,25 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                           <p className="text-xs text-slate-500 mt-0.5">
                             {p.categoryName || 'General'} · {p.unit}
                           </p>
+                          {(() => {
+                            const disp = resolveProductDisplayNames(p);
+                            return (
+                              <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                <span className="text-[11px] text-[#0F5132] font-medium truncate max-w-[180px]">
+                                  বাংলা: {disp.bn}
+                                </span>
+                                {!disp.hasConfirmedBengali && canEditProducts && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditProductModal(p)}
+                                    className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800"
+                                  >
+                                    Review BN
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
                           {p.unitPrices && p.unitPrices.length > 0 && (
                             <p className="text-[11px] text-slate-500 mt-0.5 truncate">
                               Packs: {unitOptions.map((u) => `${u.label} ${formatCurrency(u.sellingPrice)}`).join(' · ')}
@@ -1838,12 +1969,21 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                     {viewingProduct.barcode ? ` · Barcode: ${viewingProduct.barcode}` : ''}
                   </p>
                   <h3 className="text-xl font-bold text-slate-900">{viewingProduct.name}</h3>
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    {viewingProduct.description || 'No description added.'}
-                  </p>
-                  {viewingProduct.otherDetails && (
-                    <p className="text-xs text-slate-500">{viewingProduct.otherDetails}</p>
-                  )}
+                  {(() => {
+                    const disp = resolveProductDisplayNames(viewingProduct);
+                    const { cleanNotes } = extractCustomTranslations(viewingProduct.otherDetails);
+                    return (
+                      <>
+                        <p className="text-xs text-[#0F5132] font-medium">
+                          বাংলা: {disp.bn} · English: {disp.en}
+                        </p>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          {viewingProduct.description || 'No description added.'}
+                        </p>
+                        {cleanNotes && <p className="text-xs text-slate-500">{cleanNotes}</p>}
+                      </>
+                    );
+                  })()}
                   <div className="flex flex-wrap items-center gap-3 pt-1 text-xs">
                     <span
                       className={`font-semibold ${
@@ -2064,10 +2204,112 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                     required
                     maxLength={120}
                     value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="e.g. Fortune Mustard Oil 1 Litre"
+                    onChange={(e) => {
+                      setName(e.target.value);
+                      setAiNormalizeNote(null);
+                    }}
+                    placeholder="e.g. Fortune Mustard Oil / সরিষার তেল / sorsher tel 1L"
                     className="w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm focus:border-[#0F5132] focus:outline-none min-h-[44px]"
                   />
+
+                  {liveNormalizedSuggestion && (
+                    <div className="mt-2 rounded-xl border border-emerald-200/80 bg-emerald-50/50 p-3 space-y-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F5132]">
+                          <Languages className="w-3.5 h-3.5" />
+                          Customer Language Display (বাংলা / English)
+                        </span>
+                        <button
+                          type="button"
+                          disabled={aiNormalizing}
+                          onClick={() => void handleApplyAiNormalization()}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#0F5132]/30 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0F5132] hover:bg-emerald-50 disabled:opacity-50"
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          {aiNormalizing ? 'Translating...' : 'Suggest BN & EN (AI)'}
+                        </button>
+                      </div>
+
+                      <div className="rounded-lg bg-white border border-emerald-200/70 px-2.5 py-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px]">
+                        <span>
+                          <span className="text-slate-500">Customer sees in বাংলা:</span>{' '}
+                          <strong className="text-slate-900">{liveResolvedDisplay.bn}</strong>
+                        </span>
+                        <span>
+                          <span className="text-slate-500">English:</span>{' '}
+                          <strong className="text-slate-900">{liveResolvedDisplay.en}</strong>
+                        </span>
+                        {!liveResolvedDisplay.hasConfirmedBengali && (
+                          <span className="text-amber-700 font-semibold">
+                            Needs Bengali review or tap Suggest BN &amp; EN
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            Bengali Name Override (বাংলা)
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={100}
+                            value={customBnName}
+                            onChange={(e) => setCustomBnName(e.target.value)}
+                            placeholder={`Auto: ${liveResolvedDisplay.bn}`}
+                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-[#0F5132] focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-700 mb-1">
+                            English Name Override (Optional)
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={100}
+                            value={customEnName}
+                            onChange={(e) => setCustomEnName(e.target.value)}
+                            placeholder={`Auto: ${liveResolvedDisplay.en}`}
+                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:border-[#0F5132] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {liveNormalizedSuggestion.suggestedUnit &&
+                          liveNormalizedSuggestion.suggestedUnit !== unit && (
+                            <button
+                              type="button"
+                              onClick={() => setUnit(liveNormalizedSuggestion.suggestedUnit!)}
+                              className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:border-[#0F5132] hover:text-[#0F5132]"
+                            >
+                              Set Unit: {liveNormalizedSuggestion.suggestedUnit}
+                            </button>
+                          )}
+                        {liveNormalizedSuggestion.otherDetailsTags && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOtherDetails((prev) =>
+                                prev.includes('Search tags:')
+                                  ? prev
+                                  : prev.trim()
+                                    ? `${prev.trim()} · ${liveNormalizedSuggestion.otherDetailsTags}`.slice(0, 380)
+                                    : liveNormalizedSuggestion.otherDetailsTags.slice(0, 380)
+                              )
+                            }
+                            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-800 hover:border-[#0F5132] hover:text-[#0F5132]"
+                          >
+                            + Add Bengali/English Search Tags
+                          </button>
+                        )}
+                      </div>
+
+                      {aiNormalizeNote && (
+                        <p className="text-[11px] text-[#0F5132] font-medium">{aiNormalizeNote}</p>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div>

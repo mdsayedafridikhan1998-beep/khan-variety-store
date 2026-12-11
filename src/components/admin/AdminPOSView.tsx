@@ -24,6 +24,7 @@ import {
 } from '../../lib/productUnits';
 import { createOfflineSale } from '../../lib/storeOperations';
 import type { ActorAuditInfo } from '../../lib/teamOperations';
+import { matchesBilingualProductQuery } from '../../lib/bengaliNormalizer';
 import { StoreImage } from '../StoreImage';
 
 interface AdminPOSViewProps {
@@ -58,14 +59,9 @@ export const AdminPOSView: React.FC<AdminPOSViewProps> = ({
   const [receiptSale, setReceiptSale] = useState<OfflineSale | null>(null);
 
   const availableProducts = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return products.filter(
-      (p) =>
-        !p.isArchived &&
-        (!q ||
-          p.name.toLowerCase().includes(q) ||
-          p.categoryName.toLowerCase().includes(q) ||
-          (p.barcode || '').toLowerCase().includes(q))
+      (p) => !p.isArchived && (!q || matchesBilingualProductQuery(p, q))
     );
   }, [products, search]);
 

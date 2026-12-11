@@ -1,13 +1,20 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Clock, PackageCheck, ShoppingBag, X } from 'lucide-react';
-import type { Order, OrderStatus, ShopSettings } from '../../types';
+import type { Order, OrderStatus, Product, ShopSettings } from '../../types';
+import {
+  getDisplayOrderItemName,
+  getDisplayUnitLabel,
+  type ShopLanguage,
+} from '../../lib/bilingualDisplay';
 import { formatCurrency, formatDateTime } from '../../lib/format';
 import { formatReadableFirebaseError } from '../../lib/productUnits';
 import { cancelCustomerOrder } from '../../lib/storeOperations';
 
 interface CustomerOrdersViewProps {
   orders: Order[];
+  products: Product[];
   shop: ShopSettings;
+  language: ShopLanguage;
   isSignedIn: boolean;
   onRequireAuth: () => void;
 }
@@ -16,7 +23,9 @@ const PROGRESS_STEPS: OrderStatus[] = ['Pending', 'Accepted', 'Preparing', 'Read
 
 export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
   orders,
+  products,
   shop,
+  language,
   isSignedIn,
   onRequireAuth,
 }) => {
@@ -25,6 +34,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const allowCancel = shop.orderSettings?.allowCustomerCancelPending !== false;
+  const isBn = language === 'bn';
 
   const currentOrders = useMemo(
     () => orders.filter((o) => !['Completed', 'Rejected', 'Cancelled'].includes(o.status)),
@@ -55,16 +65,20 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
     return (
       <div className="rounded-2xl border border-stone-200 bg-white p-10 text-center max-w-lg mx-auto my-8">
         <PackageCheck className="w-10 h-10 text-[#0F5132] mx-auto mb-3" />
-        <h2 className="text-lg font-semibold text-stone-900">Sign in to view your orders</h2>
+        <h2 className="text-lg font-semibold text-stone-900">
+          {isBn ? 'আপনার অর্ডার দেখতে সাইন ইন করুন' : 'Sign in to view your orders'}
+        </h2>
         <p className="mt-1.5 text-sm text-stone-600">
-          Track pickup readiness, inspect itemized receipts, and view your past purchases.
+          {isBn
+            ? 'পিকআপের অবস্থা দেখুন এবং আগের কেনাকাটার তালিকা পর্যালোচনা করুন।'
+            : 'Track pickup readiness, inspect itemized receipts, and view your past purchases.'}
         </p>
         <button
           type="button"
           onClick={onRequireAuth}
           className="mt-5 px-5 py-2.5 rounded-lg bg-[#0F5132] text-white text-sm font-medium hover:bg-[#0c4228]"
         >
-          Sign In / Register
+          {isBn ? 'সাইন ইন / রেজিস্টার' : 'Sign In / Register'}
         </button>
       </div>
     );
@@ -74,9 +88,11 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
     <div className="space-y-6 pb-24 lg:pb-12">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-stone-900">My Orders</h1>
+          <h1 className="text-2xl font-bold text-stone-900">{isBn ? 'আমার অর্ডার' : 'My Orders'}</h1>
           <p className="text-sm text-stone-500 mt-0.5">
-            Track live store pickup status from {shop.shopName}
+            {isBn
+              ? `${shop.shopName}-এ পিকআপের অবস্থা দেখুন`
+              : `Track live store pickup status from ${shop.shopName}`}
           </p>
         </div>
 
@@ -88,7 +104,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
               tab === 'current' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
             }`}
           >
-            Current Orders ({currentOrders.length})
+            {isBn ? `চলতি অর্ডার (${currentOrders.length})` : `Current Orders (${currentOrders.length})`}
           </button>
           <button
             type="button"
@@ -97,7 +113,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
               tab === 'previous' ? 'bg-white text-stone-900 shadow-xs' : 'text-stone-600 hover:text-stone-900'
             }`}
           >
-            Previous Orders ({previousOrders.length})
+            {isBn ? `আগের অর্ডার (${previousOrders.length})` : `Previous Orders (${previousOrders.length})`}
           </button>
         </div>
       </div>
@@ -110,10 +126,18 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
         <div className="rounded-2xl border border-stone-200 bg-white p-10 text-center">
           <ShoppingBag className="w-10 h-10 text-stone-300 mx-auto mb-3" />
           <h3 className="text-base font-semibold text-stone-900">
-            {tab === 'current' ? 'No active pickup orders' : 'No previous orders yet'}
+            {tab === 'current'
+              ? isBn
+                ? 'কোনো চলতি পিকআপ অর্ডার নেই'
+                : 'No active pickup orders'
+              : isBn
+                ? 'এখনো কোনো আগের অর্ডার নেই'
+                : 'No previous orders yet'}
           </h3>
           <p className="mt-1 text-sm text-stone-500">
-            When you place a store pickup order, its status will update live here.
+            {isBn
+              ? 'দোকান থেকে পিকআপ অর্ডার করলে এখানে তার লাইভ আপডেট দেখা যাবে।'
+              : 'When you place a store pickup order, its status will update live here.'}
           </p>
         </div>
       ) : (
@@ -175,7 +199,8 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
                     {order.items.slice(0, 3).map((item, idx) => (
                       <div key={idx} className="flex justify-between gap-2">
                         <span className="truncate">
-                          {item.productName} × {item.quantity} {item.unitLabel || item.unit}
+                          {getDisplayOrderItemName(item, products, language)} × {item.quantity}{' '}
+                          {getDisplayUnitLabel(item.unitLabel || item.unit, language)}
                         </span>
                         <span className="font-mono tabular-nums shrink-0">
                           {formatCurrency(item.lineTotal)}
@@ -205,7 +230,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
                         onClick={() => handleCancel(order)}
                         className="px-3 py-2 rounded-lg border border-red-200 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 min-h-[38px]"
                       >
-                        {cancellingId === order.id ? 'Cancelling...' : 'Cancel'}
+                        {cancellingId === order.id ? (isBn ? 'বাতিল হচ্ছে...' : 'Cancelling...') : isBn ? 'বাতিল' : 'Cancel'}
                       </button>
                     )}
                     <button
@@ -213,7 +238,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
                       onClick={() => setSelectedOrder(order)}
                       className="px-3.5 py-2 rounded-lg border border-stone-200 text-xs font-medium text-stone-800 hover:bg-stone-50 min-h-[38px]"
                     >
-                      Details
+                      {isBn ? 'বিস্তারিত' : 'Details'}
                     </button>
                   </div>
                 </div>
@@ -260,14 +285,19 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
               </div>
 
               <div className="space-y-2">
-                <h4 className="text-xs font-semibold text-stone-500 uppercase tracking-wider">Items</h4>
+                <h4 className="text-xs font-semibold text-stone-500 uppercase tracking-wider">
+                  {isBn ? 'পণ্য তালিকা' : 'Items'}
+                </h4>
                 <div className="divide-y divide-stone-100 border border-stone-200 rounded-xl overflow-hidden">
                   {selectedOrder.items.map((item, idx) => (
                     <div key={idx} className="flex items-center justify-between px-4 py-3 text-sm">
                       <div>
-                        <p className="font-medium text-stone-900">{item.productName}</p>
+                        <p className="font-medium text-stone-900">
+                          {getDisplayOrderItemName(item, products, language)}
+                        </p>
                         <p className="text-xs text-stone-500 font-mono tabular-nums">
-                          {item.quantity} × {item.unitLabel || item.unit} @ {formatCurrency(item.sellingPrice)}
+                          {item.quantity} × {getDisplayUnitLabel(item.unitLabel || item.unit, language)} @{' '}
+                          {formatCurrency(item.sellingPrice)}
                         </p>
                       </div>
                       <span className="font-mono font-semibold tabular-nums text-stone-900">
@@ -280,7 +310,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
 
               {selectedOrder.note && (
                 <div className="text-xs text-stone-600">
-                  <strong>Your Note:</strong> {selectedOrder.note}
+                  <strong>{isBn ? 'আপনার নোট:' : 'Your Note:'}</strong> {selectedOrder.note}
                 </div>
               )}
 
@@ -296,7 +326,7 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
 
             <div className="px-6 py-4 border-t border-stone-100 flex items-center justify-between bg-stone-50">
               <div>
-                <p className="text-xs text-stone-500">Order Total</p>
+                <p className="text-xs text-stone-500">{isBn ? 'সর্বমোট' : 'Order Total'}</p>
                 <p className="text-lg font-bold text-stone-900 font-mono tabular-nums">
                   {formatCurrency(selectedOrder.totalAmount)}
                 </p>
@@ -308,7 +338,13 @@ export const CustomerOrdersView: React.FC<CustomerOrdersViewProps> = ({
                   onClick={() => handleCancel(selectedOrder)}
                   className="px-4 py-2 rounded-lg border border-red-200 bg-white text-xs font-semibold text-red-700 hover:bg-red-50"
                 >
-                  {cancellingId === selectedOrder.id ? 'Cancelling...' : 'Cancel Pending Order'}
+                  {cancellingId === selectedOrder.id
+                    ? isBn
+                      ? 'বাতিল হচ্ছে...'
+                      : 'Cancelling...'
+                    : isBn
+                      ? 'পেন্ডিং অর্ডার বাতিল করুন'
+                      : 'Cancel Pending Order'}
                 </button>
               )}
             </div>

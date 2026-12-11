@@ -1,0 +1,158 @@
+name: Build Android APK (AAHAN SHOP)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Build Vite web assets
+        run: npm run build
+
+      - name: Sync web bundle to Capacitor Android
+        run: npx cap sync android
+
+      - name: Configure and verify google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -f android/app/google-services.json ]; then
+            echo "Using committed android/app/google-services.json"
+          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            case "$GOOGLE_SERVICES_JSON" in
+              \{*) printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json ;;
+              *) printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > android/app/google-services.json ;;
+            esac
+            echo "Wrote android/app/google-services.json from GOOGLE_SERVICES_JSON secret"
+          else
+            echo "::warning::android/app/google-services.json not found. Add android/app/google-services.json or secret GOOGLE_SERVICES_JSON for native Google Sign-In and Android Phone OTP."
+          fi
+
+          if [ -f android/app/google-services.json ]; then
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("android/app/google-services.json", "utf8"));
+              const projectId = cfg?.project_info?.project_id;
+              if (projectId !== "groovy-life-fdrm3") {
+                console.error("ERROR: google-services.json project_id is " + projectId + " (expected groovy-life-fdrm3)");
+                process.exit(1);
+              }
+              const clients = Array.isArray(cfg?.client) ? cfg.client : [];
+              const matchingClient = clients.find(c => c?.client_info?.android_client_info?.package_name === "com.aahanshop.app");
+              if (!matchingClient) {
+                console.error("ERROR: google-services.json has no Android client for package com.aahanshop.app");
+                process.exit(1);
+              }
+              const oauthClients = Array.isArray(matchingClient.oauth_client) ? matchingClient.oauth_client : [];
+              const hasWebClient = oauthClients.some(o => o.client_type === 3);
+              const hasAndroidClient = oauthClients.some(o => o.client_type === 1);
+              console.log("Verified google-services.json -> project_id:", projectId, "package:", "com.aahanshop.app", "android_app_id:", matchingClient.client_info.mobilesdk_app_id);
+              if (!hasAndroidClient || !hasWebClient) {
+                console.log("::warning::google-services.json oauth_client is missing Android (type 1) or Web (type 3) entry. Ensure SHA-1 and Google Sign-In are enabled in Firebase Console, then re-download google-services.json.");
+              }
+            '
+          fi
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configure and verify Android signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/ci-signing.keystore
+            if [ ! -s android/app/ci-signing.keystore ]; then
+              echo "::error::Decoded android/app/ci-signing.keystore from ANDROID_KEYSTORE_BASE64 is missing or empty."
+              exit 1
+            fi
+            if [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+              echo "::error::ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD secrets must all be set when using ANDROID_KEYSTORE_BASE64."
+              exit 1
+            fi
+            echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/app/ci-signing.keystore" >> "$GITHUB_ENV"
+            echo "Verified custom signing keystore from ANDROID_KEYSTORE_BASE64 secret"
+          else
+            if [ ! -s android/app/debug.keystore ]; then
+              echo "::error::android/app/debug.keystore is missing from the repository and ANDROID_KEYSTORE_BASE64 secret is not set. Commit android/app/debug.keystore to GitHub (never generate a new random keystore, or Firebase SHA-1/SHA-256 will change)."
+              exit 1
+            fi
+            keytool -list -v -keystore android/app/debug.keystore -storepass android -alias androiddebugkey -storetype PKCS12 | grep -E "Alias name:|SHA1:|SHA256:"
+            echo "Verified repository signing keystore: android/app/debug.keystore"
+          fi
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36'
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x android/gradlew
+
+      - name: Build Android Debug APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Verify APK and print signing SHA-1 / SHA-256 fingerprints
+        run: |
+          ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+          echo "### APK Certificate Fingerprints (register both in Firebase Console for com.aahanshop.app)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          keytool -printcert -jarfile android/app/build/outputs/apk/debug/app-debug.apk | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aahan-shop-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
