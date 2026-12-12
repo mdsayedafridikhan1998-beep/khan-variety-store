@@ -48,6 +48,7 @@ import {
 } from './lib/permissions';
 import { checkAndActivatePendingInvite } from './lib/teamOperations';
 import { exitCapacitorApp, setupCapacitorAndroidBackHandler } from './lib/capacitorBridge';
+import { useAutoProductImages } from './hooks/useAutoProductImages';
 import {
   getDisplayProductName,
   getDisplayUnitLabel,
@@ -130,6 +131,7 @@ export default function App() {
   const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const resolvedProductImages = useAutoProductImages(products);
 
   const checkedInviteUidRef = useRef<string | null>(null);
   const backStateRef = useRef({
@@ -803,6 +805,7 @@ export default function App() {
           {adminTab === 'products' && (
             <AdminProductsView
               products={products}
+              resolvedImages={resolvedProductImages}
               catalogError={catalogError}
               categories={categories}
               orders={orders}
@@ -1027,6 +1030,7 @@ export default function App() {
             shop={shop}
             categories={categories}
             products={products}
+            resolvedImages={resolvedProductImages}
             loading={catalogLoading}
             cart={cart}
             language={language}
@@ -1150,6 +1154,7 @@ export default function App() {
         isOpen={assistantOpen}
         onClose={() => setAssistantOpen(false)}
         products={products}
+        resolvedImages={resolvedProductImages}
         shop={shop}
         cart={cart}
         language={language}
@@ -1162,6 +1167,7 @@ export default function App() {
         isOpen={cartOpen}
         onClose={() => setCartOpen(false)}
         cart={cart}
+        resolvedImages={resolvedProductImages}
         shop={shop}
         userProfile={userProfile}
         language={language}

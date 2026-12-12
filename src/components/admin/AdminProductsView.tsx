@@ -4,6 +4,7 @@ import {
   Archive,
   Boxes,
   Camera,
+  Check,
   CheckCircle2,
   CheckSquare,
   Edit3,
@@ -12,6 +13,7 @@ import {
   FolderPlus,
   ImagePlus,
   Languages,
+  Loader2,
   Minus,
   PackageX,
   Plus,
@@ -50,6 +52,7 @@ import {
 import {
   MAX_IMAGE_INPUT_FILE_BYTES,
   compressImageToFreeDataUrl,
+  estimateBase64BinaryBytes,
   isSupportedImageFile,
 } from '../../lib/imageCompression';
 import {
@@ -74,14 +77,23 @@ import {
   setProductAvailability,
   updateCategoryAndSyncProducts,
   updateProductCatalogMeta,
+  updateProductImageOnly,
 } from '../../lib/storeOperations';
+import {
+  findFreeProductImages,
+  prepareFreeImageCandidateForSave,
+  testImageLoadable,
+  type FreeImageCandidate,
+} from '../../lib/freeProductImages';
 import type { ActorAuditInfo } from '../../lib/teamOperations';
 import type { ProductsQuickMode } from './AdminDashboardView';
+import { AutoImageBulkModal } from './AutoImageBulkModal';
 import { RemoveItemsPanel } from './RemoveItemsPanel';
 import { StoreImage } from '../StoreImage';
 
 interface AdminProductsViewProps {
   products: Product[];
+  resolvedImages?: Record<string, string>;
   catalogError?: string | null;
   categories: Category[];
   orders: Order[];
@@ -127,6 +139,7 @@ const QUICK_UNIT_PRESETS: Array<{ label: string; packSize: number; unit: Product
 
 export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   products,
+  resolvedImages = {},
   catalogError = null,
   categories,
   orders,
@@ -207,6 +220,40 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   const [aiNormalizing, setAiNormalizing] = useState(false);
   const [aiNormalizeNote, setAiNormalizeNote] = useState<string | null>(null);
 
+  // Free Automatic Product Image State
+  const [bulkAutoImageOpen, setBulkAutoImageOpen] = useState(false);
+  const [autoImageCandidates, setAutoImageCandidates] = useState<FreeImageCandidate[]>([]);
+  const [autoImageIdx, setAutoImageIdx] = useState(0);
+  const [autoImageStatus, setAutoImageStatus] = useState<
+    'idle' | 'searching' | 'matched' | 'approved' | 'no_match' | 'ambiguous' | 'error'
+  >('idle');
+  const [autoImageMessage, setAutoImageMessage] = useState<string | null>(null);
+  const [autoImageMatchInfo, setAutoImageMatchInfo] = useState<{
+    canonicalLabel: string;
+    categoryLabel?: string;
+  } | null>(null);
+  const [preparingAutoImage, setPreparingAutoImage] = useState(false);
+
+  // Image Debugging & Health State
+  const [imageDebugOpen, setImageDebugOpen] = useState(false);
+  const [imageDebugFilter, setImageDebugFilter] = useState<'all' | 'issues' | 'saved'>('all');
+  const [testingAllImages, setTestingAllImages] = useState(false);
+  const [imageDebugResults, setImageDebugResults] = useState<
+    Record<
+      string,
+      {
+        status: 'testing' | 'ok' | 'auto_ok' | 'failed';
+        message: string;
+        testedUrl?: string;
+        testedCandidate?: FreeImageCandidate;
+        dimensions?: string;
+      }
+    >
+  >({});
+  const [debugBusyId, setDebugBusyId] = useState<string | null>(null);
+  const [debugReplaceTarget, setDebugReplaceTarget] = useState<Product | null>(null);
+  const debugReplaceInputRef = useRef<HTMLInputElement | null>(null);
+
   // Inline Stock Modal State
   const [stockModal, setStockModal] = useState<{
     product: Product;
@@ -234,6 +281,8 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const modalFormRef = useRef<HTMLFormElement | null>(null);
+  const manualPhotoLockRef = useRef(false);
+  const autoSearchSeqRef = useRef(0);
 
   useEffect(() => {
     return () => {
@@ -312,6 +361,11 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
       archived: products.filter((p) => p.isArchived).length,
     };
   }, [products]);
+
+  const productsMissingImages = useMemo(
+    () => products.filter((p) => !p.isArchived && (!p.imageUrl || !p.imageUrl.trim())),
+    [products]
+  );
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -398,6 +452,14 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
 
   const openNewProductModal = () => {
     resetPendingPhoto();
+    manualPhotoLockRef.current = false;
+    autoSearchSeqRef.current += 1;
+    setAutoImageCandidates([]);
+    setAutoImageIdx(0);
+    setAutoImageStatus('idle');
+    setAutoImageMessage(null);
+    setAutoImageMatchInfo(null);
+    setPreparingAutoImage(false);
     setViewingProduct(null);
     setEditingProduct(null);
     setName('');
@@ -469,6 +531,14 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
 
   const openEditProductModal = (p: Product) => {
     resetPendingPhoto();
+    manualPhotoLockRef.current = Boolean(p.imageUrl && p.imageUrl.trim());
+    autoSearchSeqRef.current += 1;
+    setAutoImageCandidates([]);
+    setAutoImageIdx(0);
+    setAutoImageStatus('idle');
+    setAutoImageMessage(null);
+    setAutoImageMatchInfo(null);
+    setPreparingAutoImage(false);
     setViewingProduct(null);
     setEditingProduct(p);
     const extracted = extractCustomTranslations(p.otherDetails);
@@ -507,7 +577,8 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   };
 
   const closeProductModal = () => {
-    if (saving) return;
+    if (saving || preparingAutoImage) return;
+    autoSearchSeqRef.current += 1;
     resetPendingPhoto();
     setIsProductModalOpen(false);
   };
@@ -515,6 +586,11 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   const processSelectedPhotoFile = async (file: File) => {
     setError(null);
     setPhotoUploadError(null);
+    manualPhotoLockRef.current = true;
+    autoSearchSeqRef.current += 1;
+    setAutoImageStatus('idle');
+    setAutoImageMessage(null);
+    setAutoImageMatchInfo(null);
 
     if (!isSupportedImageFile(file)) {
       const msg = 'Please select a valid image file (JPG, PNG, or WebP).';
@@ -575,8 +651,155 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
   };
 
   const handleClearPhoto = () => {
+    manualPhotoLockRef.current = true;
+    autoSearchSeqRef.current += 1;
     resetPendingPhoto();
     setImageUrl('');
+    setAutoImageStatus('idle');
+    setAutoImageMatchInfo(null);
+    setAutoImageMessage('Photo removed. Upload a custom image or click "Find Food Image" anytime.');
+  };
+
+  const runFreeAutoImageLookup = async (
+    queryText: string,
+    opts?: { skipLocalCache?: boolean; force?: boolean; cycleExisting?: boolean }
+  ) => {
+    const trimmed = queryText.trim();
+    if (!trimmed) {
+      setAutoImageStatus('idle');
+      setAutoImageMessage(null);
+      setAutoImageMatchInfo(null);
+      return;
+    }
+
+    if (opts?.cycleExisting && autoImageCandidates.length > 1) {
+      const nextIdx = (autoImageIdx + 1) % autoImageCandidates.length;
+      const nextCand = autoImageCandidates[nextIdx];
+      manualPhotoLockRef.current = false;
+      resetPendingPhoto();
+      setAutoImageIdx(nextIdx);
+      setImageUrl(nextCand.url);
+      setAutoImageStatus('matched');
+      setAutoImageMessage(
+        `Suggested food image (${nextIdx + 1}/${autoImageCandidates.length}) · ${nextCand.sourceLabel}`
+      );
+      return;
+    }
+
+    const seq = ++autoSearchSeqRef.current;
+    const selectedCategoryName = categories.find((c) => c.id === categoryId)?.name;
+    setAutoImageStatus('searching');
+    setAutoImageMessage('Searching free food & grocery image sources...');
+
+    try {
+      const result = await findFreeProductImages({
+        productName: trimmed,
+        categoryName: selectedCategoryName,
+        existingProducts: products,
+        includeExternalSources: true,
+        skipLocalCache: Boolean(opts?.skipLocalCache),
+        limit: 8,
+      });
+
+      if (autoSearchSeqRef.current !== seq) return;
+      if (!opts?.force && manualPhotoLockRef.current) return;
+
+      if (result.status === 'matched' && result.candidates.length > 0) {
+        const startIdx =
+          opts?.skipLocalCache && result.candidates.length > 1 && result.candidates[0].url === imageUrl
+            ? 1
+            : 0;
+        const chosen = result.candidates[startIdx] || result.candidates[0];
+        if (opts?.force) {
+          manualPhotoLockRef.current = false;
+          resetPendingPhoto();
+        }
+        setAutoImageCandidates(result.candidates);
+        setAutoImageIdx(startIdx);
+        setAutoImageMatchInfo({
+          canonicalLabel: result.canonicalLabel,
+          categoryLabel: result.categoryLabel,
+        });
+        setImageUrl(chosen.url);
+        setAutoImageStatus('matched');
+        setAutoImageMessage(
+          `Suggested food image (${startIdx + 1}/${result.candidates.length}) · ${chosen.sourceLabel}`
+        );
+      } else {
+        setAutoImageCandidates([]);
+        setAutoImageIdx(0);
+        setAutoImageMatchInfo(null);
+        if (!manualPhotoLockRef.current || opts?.force) {
+          setImageUrl('');
+        }
+        setAutoImageStatus(result.status === 'ambiguous' ? 'ambiguous' : 'no_match');
+        setAutoImageMessage(
+          result.reason || 'No confident food match found — showing clean placeholder.'
+        );
+      }
+    } catch {
+      if (autoSearchSeqRef.current !== seq) return;
+      setAutoImageStatus('error');
+      setAutoImageMessage('Could not reach free image sources right now. You can upload a photo manually.');
+    }
+  };
+
+  useEffect(() => {
+    if (!isProductModalOpen || editingProduct || !canUploadPhotos) return;
+    if (manualPhotoLockRef.current || pendingFile) return;
+
+    const trimmed = name.trim();
+    if (trimmed.length < 2) {
+      autoSearchSeqRef.current += 1;
+      setAutoImageCandidates([]);
+      setAutoImageIdx(0);
+      setAutoImageStatus('idle');
+      setAutoImageMessage(null);
+      setAutoImageMatchInfo(null);
+      setImageUrl('');
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      void runFreeAutoImageLookup(trimmed);
+    }, 520);
+
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [name, categoryId, isProductModalOpen, editingProduct, canUploadPhotos]);
+
+  const handleApproveAutoImage = async () => {
+    const activeCand = autoImageCandidates[autoImageIdx];
+    if (!activeCand || preparingAutoImage) return;
+    setPreparingAutoImage(true);
+    setAutoImageMessage('Preparing compressed free image...');
+    try {
+      const prepared = await prepareFreeImageCandidateForSave({
+        candidate: activeCand,
+        productName: name.trim() || activeCand.title || 'Product',
+      });
+      manualPhotoLockRef.current = true;
+      setImageUrl(prepared.imageUrl);
+      setAutoImageStatus('approved');
+      setAutoImageMessage(prepared.note);
+    } catch (err: unknown) {
+      setAutoImageStatus('error');
+      setAutoImageMessage(formatReadableFirebaseError(err));
+    } finally {
+      setPreparingAutoImage(false);
+    }
+  };
+
+  const handleFindAnotherFreeImage = () => {
+    if (!name.trim()) {
+      setAutoImageMessage('Enter a product name first to search free images.');
+      return;
+    }
+    if (autoImageCandidates.length > 1) {
+      void runFreeAutoImageLookup(name, { force: true, cycleExisting: true });
+    } else {
+      void runFreeAutoImageLookup(name, { force: true, skipLocalCache: true });
+    }
   };
 
   const addUnitRow = (preset?: { label: string; packSize: number; unit: ProductUnit }) => {
@@ -739,6 +962,35 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
           } finally {
             setCompressingPhoto(false);
           }
+        }
+      } else if (!pendingFile && finalImageUrl.startsWith('https://')) {
+        const matchedCand =
+          autoImageCandidates[autoImageIdx]?.url === finalImageUrl
+            ? autoImageCandidates[autoImageIdx]
+            : {
+                id: 'auto_remote',
+                url: finalImageUrl,
+                thumbnailUrl: finalImageUrl,
+                source: 'wikimedia_commons' as const,
+                sourceLabel: 'Free Public Image',
+                title: trimmedName,
+              };
+        try {
+          setPreparingAutoImage(true);
+          const prepared = await prepareFreeImageCandidateForSave({
+            candidate: matchedCand,
+            productName: trimmedName,
+          });
+          finalImageUrl = prepared.imageUrl;
+        } catch (prepErr: unknown) {
+          const msg = formatReadableFirebaseError(prepErr);
+          setPhotoUploadError(msg);
+          setError(`Product image check failed: ${msg}`);
+          modalFormRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+          setSaving(false);
+          return;
+        } finally {
+          setPreparingAutoImage(false);
         }
       }
 
@@ -1133,6 +1385,239 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
     }
   };
 
+  const getProductImageUrlStatus = (p: Product) => {
+    const raw = (p.imageUrl || '').trim();
+    const preview = resolvedImages[p.id] || '';
+    if (!raw) {
+      return {
+        kind: 'empty' as const,
+        label: preview ? 'Empty in Firestore (Auto-Preview Active)' : 'Missing (Empty URL in Firestore)',
+        tone: 'amber' as const,
+      };
+    }
+    if (raw.startsWith('data:image/')) {
+      const kb = Math.max(1, Math.ceil(estimateBase64BinaryBytes(raw) / 1024));
+      return {
+        kind: 'data_url' as const,
+        label: `Saved · Compressed Image (${kb} KB)`,
+        tone: 'emerald' as const,
+      };
+    }
+    if (raw.startsWith('/src/assets/')) {
+      return {
+        kind: 'asset' as const,
+        label: 'Saved · Bundled Asset',
+        tone: 'emerald' as const,
+      };
+    }
+    if (raw.startsWith('https://') || raw.startsWith('http://')) {
+      let host = 'HTTPS URL';
+      try {
+        host = new URL(raw).hostname;
+      } catch {
+        host = 'Invalid URL';
+      }
+      return {
+        kind: 'https' as const,
+        label: `Saved · ${host}`,
+        tone: host === 'Invalid URL' ? ('red' as const) : ('blue' as const),
+      };
+    }
+    return {
+      kind: 'invalid' as const,
+      label: 'Invalid Image URL Format',
+      tone: 'red' as const,
+    };
+  };
+
+  const handleTestProductImage = async (p: Product) => {
+    setImageDebugResults((prev) => ({
+      ...prev,
+      [p.id]: { status: 'testing', message: 'Testing image URL & loadability...' },
+    }));
+
+    const stored = (p.imageUrl || '').trim();
+    if (stored) {
+      const check = await testImageLoadable(stored, 7000);
+      if (check.ok) {
+        setImageDebugResults((prev) => ({
+          ...prev,
+          [p.id]: {
+            status: 'ok',
+            message: `Loaded cleanly (${check.width}×${check.height}px)`,
+            testedUrl: stored,
+            dimensions: `${check.width}×${check.height}px`,
+          },
+        }));
+      } else {
+        setImageDebugResults((prev) => ({
+          ...prev,
+          [p.id]: {
+            status: 'failed',
+            message: check.error || 'Failed to load stored image URL',
+            testedUrl: stored,
+          },
+        }));
+      }
+      return;
+    }
+
+    // Stored imageUrl is empty -> test free automatic image lookup & real image loading
+    try {
+      const search = await findFreeProductImages({
+        productName: p.name,
+        categoryName: p.categoryName,
+        existingProducts: products,
+        includeExternalSources: true,
+        limit: 4,
+      });
+      if (search.candidates.length === 0) {
+        setImageDebugResults((prev) => ({
+          ...prev,
+          [p.id]: {
+            status: 'failed',
+            message: search.reason || 'Empty imageUrl in Firestore and no free match found.',
+          },
+        }));
+        return;
+      }
+
+      const failureReasons: string[] = [];
+      for (const cand of search.candidates) {
+        const check = await testImageLoadable(cand.url, 6000);
+        if (check.ok) {
+          setImageDebugResults((prev) => ({
+            ...prev,
+            [p.id]: {
+              status: 'auto_ok',
+              message: `Firestore URL empty · Free match (${cand.sourceLabel}) loaded OK (${check.width}×${check.height}px)`,
+              testedUrl: cand.url,
+              testedCandidate: cand,
+              dimensions: `${check.width}×${check.height}px`,
+            },
+          }));
+          return;
+        }
+        failureReasons.push(`${cand.sourceLabel}: ${check.error || 'failed'}`);
+      }
+
+      setImageDebugResults((prev) => ({
+        ...prev,
+        [p.id]: {
+          status: 'failed',
+          message: `Firestore URL empty; free candidates failed (${failureReasons.slice(0, 2).join('; ')})`,
+        },
+      }));
+    } catch (err: unknown) {
+      setImageDebugResults((prev) => ({
+        ...prev,
+        [p.id]: {
+          status: 'failed',
+          message: formatReadableFirebaseError(err),
+        },
+      }));
+    }
+  };
+
+  const handleTestAllImages = async () => {
+    if (testingAllImages) return;
+    const active = products.filter((p) => !p.isArchived);
+    if (active.length === 0) return;
+    setTestingAllImages(true);
+    try {
+      const BATCH = 4;
+      for (let i = 0; i < active.length; i += BATCH) {
+        const chunk = active.slice(i, i + BATCH);
+        await Promise.all(chunk.map((item) => handleTestProductImage(item)));
+      }
+    } finally {
+      setTestingAllImages(false);
+    }
+  };
+
+  const handleSaveDebugMatchedImage = async (p: Product, cand: FreeImageCandidate) => {
+    if (debugBusyId) return;
+    setDebugBusyId(p.id);
+    try {
+      const prepared = await prepareFreeImageCandidateForSave({
+        candidate: cand,
+        productName: p.name,
+      });
+      await updateProductImageOnly({
+        productId: p.id,
+        imageUrl: prepared.imageUrl,
+        onlyIfMissing: true,
+        actor,
+        productName: p.name,
+      });
+      setImageDebugResults((prev) => ({
+        ...prev,
+        [p.id]: {
+          status: 'ok',
+          message: `Saved compressed image to Firestore (${prepared.note})`,
+          testedUrl: prepared.imageUrl,
+        },
+      }));
+      showFeedback(`Saved free image for "${p.name}".`);
+    } catch (err: unknown) {
+      const msg = formatReadableFirebaseError(err);
+      setImageDebugResults((prev) => ({
+        ...prev,
+        [p.id]: { status: 'failed', message: msg },
+      }));
+      showFeedback(msg, true);
+    } finally {
+      setDebugBusyId(null);
+    }
+  };
+
+  const handleDebugReplaceFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    const target = debugReplaceTarget;
+    e.target.value = '';
+    setDebugReplaceTarget(null);
+    if (!file || !target) return;
+
+    if (!isSupportedImageFile(file)) {
+      showFeedback('Please choose a JPG, PNG, or WebP image file.', true);
+      return;
+    }
+
+    setDebugBusyId(target.id);
+    try {
+      const compressed = await compressImageToFreeDataUrl(file, { target: 'product' });
+      await updateProductImageOnly({
+        productId: target.id,
+        imageUrl: compressed.dataUrl,
+        onlyIfMissing: false,
+        actor,
+        productName: target.name,
+      });
+      setImageDebugResults((prev) => ({
+        ...prev,
+        [target.id]: {
+          status: 'ok',
+          message: `Replaced & saved (${compressed.width}×${compressed.height}px · ${Math.max(
+            1,
+            Math.ceil(compressed.binaryBytes / 1024)
+          )} KB)`,
+          testedUrl: compressed.dataUrl,
+          dimensions: `${compressed.width}×${compressed.height}px`,
+        },
+      }));
+      showFeedback(`Updated photo for "${target.name}" in Firestore.`);
+    } catch (err: unknown) {
+      const msg = formatReadableFirebaseError(err);
+      setImageDebugResults((prev) => ({
+        ...prev,
+        [target.id]: { status: 'failed', message: msg },
+      }));
+      showFeedback(msg, true);
+    } finally {
+      setDebugBusyId(null);
+    }
+  };
+
   return (
     <div className="space-y-5 pb-24 lg:pb-10">
       {catalogError && (
@@ -1197,6 +1682,42 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
             </div>
 
             <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2.5">
+              {canEditProducts && canUploadPhotos && (
+                <button
+                  type="button"
+                  onClick={() => setBulkAutoImageOpen(true)}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-bold text-[#0F5132] hover:bg-emerald-100 min-h-[46px] whitespace-nowrap"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  Auto Add Missing Images
+                  {productsMissingImages.length > 0 && (
+                    <span className="rounded-md bg-[#0F5132] px-1.5 py-0.5 text-[10px] font-mono text-white">
+                      {productsMissingImages.length}
+                    </span>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setImageDebugOpen((v) => !v)}
+                className={`inline-flex items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-bold min-h-[46px] whitespace-nowrap transition-colors ${
+                  imageDebugOpen
+                    ? 'border-slate-900 bg-slate-900 text-white'
+                    : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                }`}
+              >
+                <ImagePlus className="w-4 h-4" />
+                Image Debugging
+                {productsMissingImages.length > 0 && (
+                  <span
+                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-mono ${
+                      imageDebugOpen ? 'bg-amber-400 text-slate-900' : 'bg-amber-100 text-amber-900'
+                    }`}
+                  >
+                    {productsMissingImages.length}
+                  </span>
+                )}
+              </button>
               {(canDeleteProducts || canEditProducts) && (
                 <button
                   type="button"
@@ -1235,6 +1756,207 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
               )}
             </div>
           </div>
+
+          {imageDebugOpen && (
+            <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4">
+              <input
+                ref={debugReplaceInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleDebugReplaceFileSelected}
+                className="hidden"
+              />
+              <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 pb-3 border-b border-slate-100">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">
+                    Image Debugging &amp; URL Health
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Inspect Firestore <span className="font-mono">imageUrl</span> status, test actual image loading in browser/WebView, or replace any product photo directly.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      { id: 'all', label: `All (${counts.active})` },
+                      { id: 'issues', label: `Missing / Failed (${productsMissingImages.length})` },
+                      { id: 'saved', label: `Saved URL (${counts.active - productsMissingImages.length})` },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setImageDebugFilter(f.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                        imageDebugFilter === f.id
+                          ? 'border-slate-900 bg-slate-900 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={testingAllImages || counts.active === 0}
+                    onClick={() => void handleTestAllImages()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F5132] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#0c4228] disabled:opacity-50"
+                  >
+                    {testingAllImages ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    )}
+                    {testingAllImages ? 'Testing All...' : 'Test All Images'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setImageDebugOpen(false)}
+                    className="p-1.5 rounded-lg border border-slate-200 text-slate-500 hover:text-slate-900"
+                    aria-label="Close Image Debugging"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="max-h-[440px] overflow-y-auto divide-y divide-slate-100 pr-1">
+                {products
+                  .filter((p) => !p.isArchived)
+                  .filter((p) => {
+                    const hasStored = Boolean(p.imageUrl && p.imageUrl.trim());
+                    const dbg = imageDebugResults[p.id];
+                    if (imageDebugFilter === 'issues') {
+                      return !hasStored || dbg?.status === 'failed';
+                    }
+                    if (imageDebugFilter === 'saved') {
+                      return hasStored;
+                    }
+                    return true;
+                  })
+                  .map((p) => {
+                    const urlInfo = getProductImageUrlStatus(p);
+                    const dbg = imageDebugResults[p.id];
+                    const disp = resolveProductDisplayNames(p);
+                    const effectiveSrc = (p.imageUrl && p.imageUrl.trim()) || dbg?.testedUrl || resolvedImages[p.id] || '';
+                    const isRowBusy = debugBusyId === p.id || dbg?.status === 'testing';
+
+                    return (
+                      <div
+                        key={`dbg-${p.id}`}
+                        className="py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                      >
+                        <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
+                          <div className="w-14 h-14 rounded-lg overflow-hidden bg-slate-100 border border-slate-200 shrink-0">
+                            <StoreImage
+                              src={effectiveSrc}
+                              alt={p.name}
+                              fallbackLabel={p.name}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-bold text-slate-900 truncate">
+                                {p.name}
+                              </span>
+                              {disp.bn && disp.bn !== p.name && (
+                                <span className="text-xs text-[#0F5132] font-medium">
+                                  ({disp.bn})
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                              <span
+                                className={`font-semibold ${
+                                  urlInfo.tone === 'emerald'
+                                    ? 'text-[#0F5132]'
+                                    : urlInfo.tone === 'red'
+                                      ? 'text-red-700'
+                                      : urlInfo.tone === 'blue'
+                                        ? 'text-sky-800'
+                                        : 'text-amber-800'
+                                }`}
+                              >
+                                URL Status: {urlInfo.label}
+                              </span>
+                              <span className="text-slate-300">·</span>
+                              <span
+                                className={`font-medium ${
+                                  dbg?.status === 'ok'
+                                    ? 'text-[#0F5132]'
+                                    : dbg?.status === 'auto_ok'
+                                      ? 'text-sky-800'
+                                      : dbg?.status === 'failed'
+                                        ? 'text-red-700'
+                                        : 'text-slate-600'
+                                }`}
+                              >
+                                Loading Status:{' '}
+                                {dbg
+                                  ? dbg.message
+                                  : effectiveSrc
+                                    ? 'Rendered in Storefront (click Test Image to verify)'
+                                    : 'Not loaded (no URL)'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isRowBusy}
+                            onClick={() => void handleTestProductImage(p)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 min-h-[36px]"
+                          >
+                            {dbg?.status === 'testing' ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            )}
+                            Test Image
+                          </button>
+
+                          {canEditProducts &&
+                            canUploadPhotos &&
+                            !p.imageUrl?.trim() &&
+                            dbg?.status === 'auto_ok' &&
+                            dbg.testedCandidate && (
+                              <button
+                                type="button"
+                                disabled={isRowBusy}
+                                onClick={() =>
+                                  void handleSaveDebugMatchedImage(p, dbg.testedCandidate!)
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-[#0F5132] hover:bg-emerald-100 disabled:opacity-50 min-h-[36px]"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                Save Free Match
+                              </button>
+                            )}
+
+                          {canEditProducts && canUploadPhotos && (
+                            <button
+                              type="button"
+                              disabled={isRowBusy}
+                              onClick={() => {
+                                setDebugReplaceTarget(p);
+                                debugReplaceInputRef.current?.click();
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 min-h-[36px]"
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                              Replace Image
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            </section>
+          )}
 
           {visibilityBannerOpen && (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-950 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -1522,11 +2244,11 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => setViewingProduct(p)}
-                                  className="w-12 h-12 rounded-lg overflow-hidden bg-slate-100 border border-slate-200/70 shrink-0 hover:opacity-90"
+                                  className="block w-12 h-12 rounded-lg overflow-hidden bg-slate-100 border border-slate-200/70 shrink-0 hover:opacity-90"
                                   title="View product details"
                                 >
                                   <StoreImage
-                                    src={p.imageUrl}
+                                    src={(p.imageUrl && p.imageUrl.trim()) || resolvedImages[p.id] || ''}
                                     alt={p.name}
                                     fallbackLabel={p.name}
                                     className="w-full h-full object-cover"
@@ -1776,10 +2498,10 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                         <button
                           type="button"
                           onClick={() => setViewingProduct(p)}
-                          className="w-16 h-16 rounded-xl overflow-hidden bg-slate-100 border border-slate-200/70 shrink-0"
+                          className="block w-16 h-16 rounded-xl overflow-hidden bg-slate-100 border border-slate-200/70 shrink-0"
                         >
                           <StoreImage
-                            src={p.imageUrl}
+                            src={(p.imageUrl && p.imageUrl.trim()) || resolvedImages[p.id] || ''}
                             alt={p.name}
                             fallbackLabel={p.name}
                             className="w-full h-full object-cover"
@@ -1955,9 +2677,9 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
 
             <div className="p-5 overflow-y-auto space-y-5">
               <div className="flex flex-col sm:flex-row gap-4">
-                <div className="w-full sm:w-40 aspect-[4/3] sm:aspect-square rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0">
+                <div className="w-full sm:w-40 aspect-[4/3] sm:aspect-square rounded-xl overflow-hidden bg-slate-100 border border-slate-200 shrink-0 relative">
                   <StoreImage
-                    src={viewingProduct.imageUrl}
+                    src={(viewingProduct.imageUrl && viewingProduct.imageUrl.trim()) || resolvedImages[viewingProduct.id] || ''}
                     alt={viewingProduct.name}
                     fallbackLabel={viewingProduct.name}
                     className="w-full h-full object-cover"
@@ -2345,22 +3067,52 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                 </div>
               </div>
 
-              {/* Optional Product Photo Section */}
+              {/* Free Automatic & Manual Product Photo Section */}
               <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-slate-800">
-                    Product Photo <span className="text-slate-400 font-normal">(Optional)</span>
-                  </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs font-semibold text-slate-800">
+                      Product Photo{' '}
+                      <span className="text-slate-400 font-normal">
+                        (Food-first free match or manual upload)
+                      </span>
+                    </label>
+                    {autoImageStatus === 'searching' && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0F5132]">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        Finding food image...
+                      </span>
+                    )}
+                    {autoImageStatus === 'approved' && (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-[#0F5132]">
+                        <Check className="w-3 h-3" />
+                        Approved
+                      </span>
+                    )}
+                  </div>
                   {activePreviewSrc && (
                     <button
                       type="button"
                       onClick={handleClearPhoto}
                       className="text-xs font-medium text-red-700 hover:underline"
                     >
-                      Remove Photo
+                      Remove Image
                     </button>
                   )}
                 </div>
+
+                {autoImageMatchInfo && (autoImageStatus === 'matched' || autoImageStatus === 'approved') && activePreviewSrc && !pendingFile && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-1.5 text-[11px] text-[#0F5132] flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong>Suggested Food Image:</strong> {autoImageMatchInfo.canonicalLabel}
+                    </span>
+                    {autoImageMatchInfo.categoryLabel && (
+                      <span className="font-medium text-slate-700">
+                        Category: {autoImageMatchInfo.categoryLabel}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 <div className="flex flex-col sm:flex-row gap-4 items-start sm:items-center">
                   <div className="w-28 h-24 rounded-xl overflow-hidden bg-white border border-slate-200 shrink-0 flex items-center justify-center">
@@ -2374,7 +3126,7 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                     ) : (
                       <div className="flex flex-col items-center justify-center text-slate-400 p-2 text-center">
                         <ImagePlus className="w-6 h-6 mb-1" />
-                        <span className="text-[11px]">No Photo</span>
+                        <span className="text-[11px]">Clean Placeholder</span>
                       </div>
                     )}
                   </div>
@@ -2382,21 +3134,52 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                   <div className="flex-1 space-y-2.5 w-full">
                     {canUploadPhotos ? (
                       <div className="flex flex-wrap gap-2">
+                        {autoImageStatus === 'matched' && activePreviewSrc && !pendingFile && (
+                          <button
+                            type="button"
+                            disabled={preparingAutoImage || saving}
+                            onClick={() => void handleApproveAutoImage()}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F5132] px-3 py-2 text-xs font-semibold text-white hover:bg-[#0c4228] min-h-[40px] whitespace-nowrap disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            {preparingAutoImage ? 'Preparing...' : 'Approve Food Image'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={
+                            !name.trim() ||
+                            autoImageStatus === 'searching' ||
+                            preparingAutoImage ||
+                            saving
+                          }
+                          onClick={handleFindAnotherFreeImage}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-[#0F5132] hover:bg-emerald-100 min-h-[40px] whitespace-nowrap disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${
+                              autoImageStatus === 'searching' ? 'animate-spin' : ''
+                            }`}
+                          />
+                          {autoImageCandidates.length > 0 || activePreviewSrc
+                            ? 'Find Another Food Image'
+                            : 'Find Food Image'}
+                        </button>
                         <button
                           type="button"
                           onClick={() => cameraInputRef.current?.click()}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 min-h-[42px]"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 min-h-[40px] whitespace-nowrap"
                         >
                           <Camera className="w-4 h-4 text-[#0F5132]" />
-                          Take Photo (Camera)
+                          Upload from Camera
                         </button>
                         <button
                           type="button"
                           onClick={() => fileInputRef.current?.click()}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 min-h-[42px]"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 min-h-[40px] whitespace-nowrap"
                         >
                           <Upload className="w-4 h-4 text-[#0F5132]" />
-                          {activePreviewSrc ? 'Change Photo' : 'Gallery / PC'}
+                          {activePreviewSrc ? 'Replace Image' : 'Upload from Gallery'}
                         </button>
 
                         <input
@@ -2418,6 +3201,20 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                     ) : (
                       <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                         Upload Photos permission is not enabled for your account. You can choose a quick icon below.
+                      </p>
+                    )}
+
+                    {autoImageMessage && !pendingFile && (
+                      <p
+                        className={`text-[11px] font-medium ${
+                          autoImageStatus === 'error'
+                            ? 'text-red-700'
+                            : autoImageStatus === 'ambiguous' || autoImageStatus === 'no_match'
+                              ? 'text-amber-800'
+                              : 'text-[#0F5132]'
+                        }`}
+                      >
+                        {autoImageMessage}
                       </p>
                     )}
 
@@ -2454,8 +3251,12 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
                           key={preset.url}
                           type="button"
                           onClick={() => {
+                            manualPhotoLockRef.current = true;
+                            autoSearchSeqRef.current += 1;
                             resetPendingPhoto();
                             setImageUrl(preset.url);
+                            setAutoImageStatus('idle');
+                            setAutoImageMessage(`Selected bundled store icon: ${preset.label}`);
                           }}
                           className={`px-2 py-0.5 rounded text-[11px] border ${
                             !pendingFile && imageUrl === preset.url
@@ -3165,6 +3966,17 @@ export const AdminProductsView: React.FC<AdminProductsViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Bulk Missing Images Review & Approval Modal */}
+      <AutoImageBulkModal
+        isOpen={bulkAutoImageOpen}
+        onClose={() => setBulkAutoImageOpen(false)}
+        missingProducts={productsMissingImages}
+        allProducts={products}
+        canUploadPhotos={canUploadPhotos}
+        actor={actor}
+        onCompleted={(msg, isErr) => showFeedback(msg, isErr)}
+      />
     </div>
   );
 };

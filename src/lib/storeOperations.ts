@@ -1075,6 +1075,74 @@ export async function archiveOrRestoreProduct(
   }
 }
 
+export async function updateProductImageOnly(params: {
+  productId: string;
+  imageUrl: string;
+  onlyIfMissing?: boolean;
+  actor?: ActorAuditInfo;
+  productName?: string;
+}): Promise<'updated' | 'skipped_existing'> {
+  const { productId, imageUrl, onlyIfMissing = true, actor, productName } = params;
+  const cleanImageUrl = imageUrl.trim();
+  if (!cleanImageUrl) {
+    throw new Error('Image URL is empty.');
+  }
+  if (!isValidImageUrlValue(cleanImageUrl, PRODUCT_IMAGE_MAX_DATA_URL_CHARS)) {
+    throw new Error(
+      'Prepared image exceeds the safe Firestore limit (~300 KB compressed) or uses an unsupported format.'
+    );
+  }
+
+  try {
+    const outcome = await runTransaction(db, async (tx) => {
+      const prodRef = doc(db, 'products', productId);
+      const snap = await tx.get(prodRef);
+      if (!snap.exists()) {
+        throw new Error('Product no longer exists.');
+      }
+      const existing = snap.data() as Product;
+      if (onlyIfMissing && existing.imageUrl && existing.imageUrl.trim() !== '') {
+        return 'skipped_existing' as const;
+      }
+
+      const candidateDoc: Record<string, unknown> = {
+        ...existing,
+        imageUrl: cleanImageUrl,
+        updatedAt: new Date(),
+      };
+      validateFirestoreDocumentSize(
+        candidateDoc,
+        PRODUCT_DOC_SAFE_LIMIT_BYTES,
+        'Product document',
+        `products/${productId}`
+      );
+
+      tx.update(prodRef, {
+        imageUrl: cleanImageUrl,
+        updatedAt: serverTimestamp(),
+      });
+      return 'updated' as const;
+    });
+
+    if (outcome === 'updated' && actor) {
+      void recordAuditLog({
+        actor,
+        action: 'PRODUCT_IMAGE_AUTO_ADDED',
+        summary: `Added approved free image for "${productName || productId}"`,
+        targetId: productId,
+        targetName: productName,
+      });
+      void touchMemberLastActive(actor.uid);
+    }
+    return outcome;
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes('Missing or insufficient permissions')) {
+      throw new Error(formatReadableFirebaseError(error));
+    }
+    handleFirestoreError(error, OperationType.UPDATE, `products/${productId}`);
+  }
+}
+
 
 
 export async function verifyProductSafeToDelete(

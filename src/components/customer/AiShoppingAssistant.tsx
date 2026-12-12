@@ -28,6 +28,7 @@ interface AiShoppingAssistantProps {
   isOpen: boolean;
   onClose: () => void;
   products: Product[];
+  resolvedImages?: Record<string, string>;
   shop: ShopSettings;
   cart: CartItem[];
   language: ShopLanguage;
@@ -46,6 +47,7 @@ export const AiShoppingAssistant: React.FC<AiShoppingAssistantProps> = ({
   isOpen,
   onClose,
   products,
+  resolvedImages = {},
   shop,
   cart,
   language,
@@ -274,7 +276,7 @@ export const AiShoppingAssistant: React.FC<AiShoppingAssistantProps> = ({
                           >
                             <div className="w-14 h-14 rounded-lg overflow-hidden bg-stone-100 shrink-0">
                               <StoreImage
-                                src={rec.product.imageUrl}
+                                src={(rec.product.imageUrl && rec.product.imageUrl.trim()) || resolvedImages[rec.product.id] || ''}
                                 alt={displayName}
                                 fallbackLabel={displayName}
                                 className="w-full h-full object-cover"

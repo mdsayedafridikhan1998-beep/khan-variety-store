@@ -40,6 +40,7 @@ interface StorefrontViewProps {
   shop: ShopSettings;
   categories: Category[];
   products: Product[];
+  resolvedImages?: Record<string, string>;
   loading: boolean;
   cart: CartItem[];
   language: ShopLanguage;
@@ -54,6 +55,7 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
   shop,
   categories,
   products,
+  resolvedImages = {},
   loading,
   cart,
   language,
@@ -175,6 +177,9 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
       (item) => getCartItemKey(item.product.id, item.selectedUnit) === getCartItemKey(productId, unitOptionId)
     )?.quantity || 0;
 
+  const getProductImageSrc = (product: Product): string =>
+    (product.imageUrl && product.imageUrl.trim()) || resolvedImages[product.id] || '';
+
   const openDetailModal = (product: Product) => {
     const activeUnit = getProductActiveUnit(product);
     setDetailProductId(product.id);
@@ -270,13 +275,15 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
             </div>
           </div>
 
-          <div className="lg:col-span-6 relative min-h-[220px] lg:min-h-[340px] bg-stone-100 group">
-            <StoreImage
-              src={banners[bannerIndex] || STORE_HERO_IMAGE}
-              alt={`${shop.shopName} banner`}
-              className="w-full h-full object-cover"
-              fallbackLabel={shop.shopName}
-            />
+          <div className="lg:col-span-6 relative h-[220px] sm:h-[260px] lg:h-full lg:min-h-[340px] bg-stone-100 group overflow-hidden">
+            <div className="absolute inset-0">
+              <StoreImage
+                src={banners[bannerIndex] || STORE_HERO_IMAGE}
+                alt={`${shop.shopName} banner`}
+                className="w-full h-full object-cover"
+                fallbackLabel={shop.shopName}
+              />
+            </div>
             {banners.length > 1 && (
               <>
                 <button
@@ -405,14 +412,16 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                   <button
                     type="button"
                     onClick={() => openDetailModal(product)}
-                    className="relative aspect-[4/3] w-full bg-stone-100 overflow-hidden text-left"
+                    className="block relative aspect-[4/3] w-full bg-stone-100 overflow-hidden text-left"
                   >
-                    <StoreImage
-                      src={product.imageUrl}
-                      alt={displayName}
-                      fallbackLabel={displayName}
-                      className={`w-full h-full object-cover ${isOutOfStock ? 'opacity-65 grayscale-[30%]' : ''}`}
-                    />
+                    <span className="absolute inset-0 block">
+                      <StoreImage
+                        src={getProductImageSrc(product)}
+                        alt={displayName}
+                        fallbackLabel={displayName}
+                        className={`w-full h-full object-cover ${isOutOfStock ? 'opacity-65 grayscale-[30%]' : ''}`}
+                      />
+                    </span>
                     {isOutOfStock && (
                       <div className="absolute inset-x-0 bottom-0 bg-red-900/85 text-white text-[11px] font-semibold text-center py-1 tracking-wide">
                         {isBn ? 'স্টক শেষ' : 'OUT OF STOCK'}
@@ -589,16 +598,18 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
                 <button
                   type="button"
                   onClick={() => openDetailModal(product)}
-                  className="relative aspect-[4/3] w-full bg-stone-100 overflow-hidden text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5132]"
+                  className="block relative aspect-[4/3] w-full bg-stone-100 overflow-hidden text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F5132]"
                 >
-                  <StoreImage
-                    src={product.imageUrl}
-                    alt={displayName}
-                    fallbackLabel={displayName}
-                    className={`w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03] ${
-                      isOutOfStock ? 'opacity-65 grayscale-[30%]' : ''
-                    }`}
-                  />
+                  <span className="absolute inset-0 block">
+                    <StoreImage
+                      src={getProductImageSrc(product)}
+                      alt={displayName}
+                      fallbackLabel={displayName}
+                      className={`w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03] ${
+                        isOutOfStock ? 'opacity-65 grayscale-[30%]' : ''
+                      }`}
+                    />
+                  </span>
                   {isOutOfStock && (
                     <div className="absolute inset-x-0 bottom-0 bg-red-900/85 text-white text-[11px] font-semibold text-center py-1 tracking-wide">
                       {isBn ? 'স্টক শেষ' : 'OUT OF STOCK'}
@@ -731,13 +742,15 @@ export const StorefrontView: React.FC<StorefrontViewProps> = ({
       {detailProduct && detailSelectedUnit && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
           <div className="w-full max-w-2xl rounded-2xl bg-white border border-stone-200 shadow-xl overflow-hidden grid grid-cols-1 md:grid-cols-2">
-            <div className="aspect-[4/3] md:aspect-auto bg-stone-100 relative">
-              <StoreImage
-                src={detailProduct.imageUrl}
-                alt={getDisplayProductName(detailProduct, language)}
-                fallbackLabel={getDisplayProductName(detailProduct, language)}
-                className="w-full h-full object-cover"
-              />
+            <div className="relative aspect-[4/3] md:aspect-auto md:min-h-[320px] bg-stone-100 overflow-hidden">
+              <div className="absolute inset-0">
+                <StoreImage
+                  src={getProductImageSrc(detailProduct)}
+                  alt={getDisplayProductName(detailProduct, language)}
+                  fallbackLabel={getDisplayProductName(detailProduct, language)}
+                  className="w-full h-full object-cover"
+                />
+              </div>
             </div>
             <div className="p-6 flex flex-col justify-between gap-5">
               <div>

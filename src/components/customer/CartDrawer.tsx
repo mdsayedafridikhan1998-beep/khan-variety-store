@@ -21,6 +21,7 @@ interface CartDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   cart: CartItem[];
+  resolvedImages?: Record<string, string>;
   shop: ShopSettings;
   userProfile: UserProfile | null;
   language: ShopLanguage;
@@ -35,6 +36,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   isOpen,
   onClose,
   cart,
+  resolvedImages = {},
   shop,
   userProfile,
   language,
@@ -195,7 +197,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   >
                     <div className="w-16 h-16 rounded-xl overflow-hidden bg-stone-100 shrink-0">
                       <StoreImage
-                        src={product.imageUrl}
+                        src={(product.imageUrl && product.imageUrl.trim()) || resolvedImages[product.id] || ''}
                         alt={displayName}
                         fallbackLabel={displayName}
                         className="w-full h-full object-cover"

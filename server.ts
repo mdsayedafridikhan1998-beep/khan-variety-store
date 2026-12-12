@@ -1,5 +1,6 @@
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
@@ -124,6 +125,74 @@ async function startServer() {
       geminiConfigured: Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY'),
       model: GEMINI_MODEL,
     });
+  });
+
+  const ALLOWED_FREE_IMAGE_HOSTS = new Set([
+    'upload.wikimedia.org',
+    'thumb.wikimedia.org',
+    'images.openfoodfacts.org',
+    'static.openfoodfacts.org',
+    'www.themealdb.com',
+  ]);
+
+  app.get('/api/free-image-proxy', async (req, res) => {
+    try {
+      const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      if (!rawUrl) {
+        res.status(400).json({ error: 'Missing image url parameter.' });
+        return;
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        res.status(400).json({ error: 'Invalid image URL.' });
+        return;
+      }
+
+      if (parsed.protocol !== 'https:' || !ALLOWED_FREE_IMAGE_HOSTS.has(parsed.hostname)) {
+        res.status(403).json({ error: 'Image host is not in the free public media allowlist.' });
+        return;
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      const upstream = await fetch(parsed.toString(), {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'AahanShopApp/1.0 (Free Grocery Image Cache)' },
+      });
+      clearTimeout(timer);
+
+      if (!upstream.ok) {
+        res.status(upstream.status).json({ error: `Upstream returned ${upstream.status}` });
+        return;
+      }
+
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!ct.startsWith('image/')) {
+        res.status(415).json({ error: 'Upstream resource is not an image.' });
+        return;
+      }
+
+      const contentLength = Number(upstream.headers.get('content-length') || 0);
+      if (contentLength > 6 * 1024 * 1024) {
+        res.status(413).json({ error: 'Image file too large.' });
+        return;
+      }
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.byteLength > 6 * 1024 * 1024) {
+        res.status(413).json({ error: 'Image file too large.' });
+        return;
+      }
+
+      res.setHeader('Content-Type', ct);
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(buf);
+    } catch {
+      res.status(502).json({ error: 'Failed to fetch free product image.' });
+    }
   });
 
   app.post('/api/ai-assistant', async (req, res) => {
@@ -423,10 +492,15 @@ ${safeItems.map((it) => `- key:${it.key} | name:${it.name}${it.categoryName ? ` 
     }
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -438,7 +512,7 @@ ${safeItems.map((it) => `- key:${it.key} | name:${it.name}${it.categoryName ? ` 
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`AAHAN SHOP server listening on http://0.0.0.0:${PORT}`);
   });
 }
