@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "1008049455874",
+    "project_id": "groovy-life-fdrm3",
+    "storage_bucket": "groovy-life-fdrm3.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1008049455874:android:07b5602c29df6f44ebf81b",
+        "android_client_info": {
+          "package_name": "com.aahanshop.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "1008049455874-v6ohslcj0hjobh6050db1dko29ei0376.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aahanshop.app",
+            "certificate_hash": "b4c28a4c6a44765af108fa95258150f689605fee"
+          }
+        },
+        {
+          "client_id": "1008049455874-tcqfp2aa55jkg42sagp7ro3n221iq8h0.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBuYSsORz9yhCLP27CWBfDrjNtN_HOg73g"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "1008049455874-tcqfp2aa55jkg42sagp7ro3n221iq8h0.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
